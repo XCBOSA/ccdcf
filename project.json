@@ -1,0 +1,18 @@
+{
+  "allowExecution": false,
+  "cLanguageStandard": "c11",
+  "cxxLanguageStandard": "c++17",
+  "description": "潮汐中继 · 原创 3D 双队脉冲竞技场",
+  "enableLegacySourceCompatibility": true,
+  "formatIdentifier": "org.forgetive.ccd.project",
+  "formatVersion": 3,
+  "linkerArguments": "-lrt -lSDL3",
+  "mainArguments": "",
+  "optimizationLevel": "-O2",
+  "parallelCompilationEnabled": true,
+  "predefinedStdin": "",
+  "projectId": "96CC166E-EB3B-4E49-98F1-48ED891722D5",
+  "references": [],
+  "shownBreakpointNotices": ["cExecutor"],
+  "useLegacyInterpreter": false
+}
