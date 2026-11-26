@@ -81,8 +81,12 @@ static int grid(float x,float z) {
 static V3 centre(int i) {
     return (V3){i%GRID_X+.5f-ARENA_X,0.f,i/GRID_X+.5f-ARENA_Z};
 }
-static void make_flow(Arena *a,int team) {
-    unsigned char *flow=a->flow[team];
+/* Lifetime is the game process. The level is immutable and all simulation runs
+   on one game event loop, so pressing Start does not rebuild either BFS. */
+static unsigned char paths[2][GRID_X*GRID_Z];
+static int paths_ready;
+static void make_flow(int team) {
+    unsigned char *flow=paths[team];
     memset(flow,255,GRID_X*GRID_Z);
     short queue[GRID_X*GRID_Z];
     int head=0,tail=0;
@@ -104,6 +108,11 @@ static void make_flow(Arena *a,int team) {
         }
     }
 }
+void arena_prepare(void) {
+    if (paths_ready) return;
+    make_flow(0); make_flow(1);
+    paths_ready=1;
+}
 static void reset_unit(Arena *a,int i,int first) {
     Unit *u=&a->units[i];
     int team=i/TEAM_MAX, slot=i%TEAM_MAX;
@@ -122,7 +131,7 @@ void arena_begin(Arena *a,int per_team,Difficulty mode,uint32_t seed) {
     a->rng=seed ? seed : 1u;
     a->left=SECONDS;
     a->winner=-1;
-    make_flow(a,0); make_flow(a,1);
+    arena_prepare();
     for (int team=0;team<2;++team) for (int n=0;n<a->per_team;++n) reset_unit(a,team*TEAM_MAX+n,1);
 }
 static void move(Unit *u,float x,float z) {
@@ -144,8 +153,10 @@ static void fire(Arena *a,int i,float yaw,float pitch) {
         if (t<travel) { travel=t; hit=j; }
     }
     int valid=hit>=0 && a->units[hit].team!=u->team && a->units[hit].shield<=0.f;
+    int eliminated=0;
     if (i) ++a->bot_shots; else ++a->player_shots;
     u->shot=i ? s->interval+.09f*(jitter(a)+1.f) : .205f;
+    u->recoil=.14f;
     u->energy-=20.f;
     if (!i) {
         a->feedback=.17f;
@@ -158,14 +169,17 @@ static void fire(Arena *a,int i,float yaw,float pitch) {
         v->hp=fmaxf(0.f,v->hp-(i ? s->damage : 29.f));
         v->flash=.16f;
         if (!v->hp) {
-            v->spawn=2.25f;
+            v->spawn=RESPAWN_SECONDS;
+            v->yaw=atan2f(u->x-v->x,v->z-u->z);
+            eliminated=1;
             ++a->teams[u->team];
             a->player_points+=(unsigned)(i==0);
             a->downs+=(unsigned)(hit==0);
+            if (i==0) a->confirmed=1.16f;
         }
     }
     Pulse *p=&a->pulses[a->pulse_cursor++%PULSE_MAX];
-    *p=(Pulse){along(b,d,.40f),along(b,d,travel),i ? .092f : .115f,u->team,valid};
+    *p=(Pulse){along(b,d,.40f),along(b,d,travel),valid ? .26f : .115f,u->team,valid,eliminated};
 }
 static int visible(const Unit *u,const Unit *v,float range) {
     float x=v->x-u->x,z=v->z-u->z,d2=x*x+z*z;
@@ -173,14 +187,14 @@ static int visible(const Unit *u,const Unit *v,float range) {
     float d=sqrtf(d2);
     return arena_trace_wall((V3){u->x,EYE_Y,u->z},(V3){x/d,0,z/d},d)>=d-.04f;
 }
-static void flow_target(const Arena *a,const Unit *u,float *dx,float *dz) {
+static void flow_target(const Unit *u,float *dx,float *dz) {
     int base=grid(u->x,u->z);
     if (base<0) return;
     int x=base%GRID_X,z=base/GRID_X,best=base;
     const int options[]={x>0 ? base-1 : -1,x<GRID_X-1 ? base+1 : -1,z>0 ? base-GRID_X : -1,z<GRID_Z-1 ? base+GRID_X : -1};
     for (int k=0;k<4;++k) {
         int n=options[(k+u->serial+u->mark+4)&3];
-        if (n>=0 && a->flow[u->team][n]<a->flow[u->team][best]) best=n;
+        if (n>=0 && paths[u->team][n]<paths[u->team][best]) best=n;
     }
     if (best!=base) {
         V3 p=centre(best);
@@ -202,8 +216,13 @@ static void pilot_bot(Arena *a,int i,float dt) {
             if (v->hp>0 && d<best && visible(u,v,s->range)) { best=d;u->mark=j; }
         }
         u->decision=.31f+.08f*jitter(a);
+        u->visibility=0.f;
     }
-    int seeing=u->mark>=0 && a->units[u->mark].hp>0 && visible(u,&a->units[u->mark],s->range);
+    if (u->visibility<=0.f) {
+        u->visibility=.08f+(float)(i%3)*.011f;
+        u->seeing=u->mark>=0 && a->units[u->mark].hp>0 && visible(u,&a->units[u->mark],s->range);
+    }
+    int seeing=u->seeing && u->mark>=0 && a->units[u->mark].hp>0 && dist2(u,&a->units[u->mark])>.0001f;
     float dx=0.f,dz=0.f;
     if (seeing) {
         Unit *v=&a->units[u->mark];
@@ -216,7 +235,7 @@ static void pilot_bot(Arena *a,int i,float dt) {
         if (u->shot<=0 && u->energy>=20.f)
             fire(a,i,u->yaw+jitter(a)*s->spread, -.024f+jitter(a)*s->spread*.73f);
     } else {
-        flow_target(a,u,&dx,&dz);
+        flow_target(u,&dx,&dz);
         if (fabsf(dx)+fabsf(dz)>.03f) u->yaw=atan2f(dx,-dz);
     }
     float mag=sqrtf(dx*dx+dz*dz);
@@ -239,10 +258,12 @@ void arena_tick(Arena *a,Pilot input,float dt) {
     if (a->finished || !(dt>0.f && dt<=.05f)) return;
     a->left=fmaxf(0.f,a->left-dt);
     a->feedback=fmaxf(0.f,a->feedback-dt);
+    a->confirmed=fmaxf(0.f,a->confirmed-dt);
     for (int i=0;i<PULSE_MAX;++i) a->pulses[i].life=fmaxf(0.f,a->pulses[i].life-dt);
     for (int i=0;i<UNIT_MAX;++i) if (enabled(a,i)) {
         Unit *u=&a->units[i];
         u->flash=fmaxf(0.f,u->flash-dt);
+        u->recoil=fmaxf(0.f,u->recoil-dt);
         if (u->hp<=0) {
             u->spawn-=dt;
             if (u->spawn<=0) reset_unit(a,i,0);
@@ -252,6 +273,8 @@ void arena_tick(Arena *a,Pilot input,float dt) {
         u->shot=fmaxf(0.f,u->shot-dt);
         u->energy=fminf(100.f,u->energy+dt*(i ? 43.f : 50.f));
         u->decision-=dt;
+        u->visibility-=dt;
+        float px=u->x,pz=u->z;
         if (i) pilot_bot(a,i,dt);
         else {
             u->yaw=input.yaw;
@@ -262,6 +285,10 @@ void arena_tick(Arena *a,Pilot input,float dt) {
             if (input.fire && u->shot<=0 && u->energy>=20.f)
                 fire(a,0,input.yaw,relay_clamp(-1.35f,input.pitch,1.35f));
         }
+        float dx=u->x-px,dz=u->z-pz;
+        float steps=sqrtf(dx*dx+dz*dz);
+        u->pace+=(fminf(1.f,steps/(2.2f*dt))-u->pace)*fminf(dt*13.f,1.f);
+        u->gait+=steps*8.f;
         if (a->teams[0]>=SCORE_GOAL || a->teams[1]>=SCORE_GOAL) break;
     }
     separate(a);

@@ -1,4 +1,5 @@
 #include "../Contents/arena.h"
+#include "../Contents/mesh.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,20 @@ static void practice_corner(Arena *a) {
     target->x=0.f;target->z=10.f;target->shield=0.f;target->shot=200.f;
 }
 int main(void) {
+    RelayVertex *storage=malloc(MESH_CAPACITY*sizeof *storage);
+    CHECK(storage);
+    RelayMeshes vertices=relay_make_meshes(storage,MESH_CAPACITY);
+    unsigned end=vertices.effect.first+vertices.effect.count;
+    CHECK(vertices.environment.count>10000 && vertices.robot.count>1200 && vertices.tool.count>300);
+    CHECK(vertices.environment.count==vertices.robot.first && vertices.effect.count==12 && end<=MESH_CAPACITY);
+    for (unsigned i=0;i<end;++i) {
+        RelayVertex p=storage[i];
+        CHECK(isfinite(p.pos[0]) && isfinite(p.pos[1]) && isfinite(p.pos[2]));
+        CHECK(isfinite(p.oct[0]) && isfinite(p.oct[1]) && fabsf(p.oct[0])<=1.f && fabsf(p.oct[1])<=1.f);
+    }
+    CHECK(relay_make_meshes(storage,20).environment.count==0);
+    printf("static geometry vertices=%u; world=%u; robot=%u\n",end,vertices.environment.count,vertices.robot.count);
+    free(storage);
     Arena a;
     for (int count=1;count<=10;++count) {
         arena_begin(&a,count,STANDARD,24);
@@ -62,6 +77,7 @@ int main(void) {
     a.units[TEAM_MAX].hp=20.f;
     advance(&a,(Pilot){.fire=1},1);
     CHECK(a.finished && a.winner==0 && a.teams[0]==35 && a.player_points==1 && !arena_count_alive(&a,1));
+    CHECK(a.confirmed>1.f && a.pulses[0].elimination && a.pulses[0].hit);
     practice_corner(&a);
     a.units[TEAM_MAX].hp=20.f;
     advance(&a,(Pilot){.fire=1},1);

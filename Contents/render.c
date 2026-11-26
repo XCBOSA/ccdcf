@@ -1,289 +1,143 @@
 #include "render.h"
+#include "mesh.h"
 #include <SDL3/SDL.h>
 #include <ccd_sdl.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-typedef struct { float pos[3]; unsigned char rgba[4]; } Vertex;
-enum { VERTEX_MAX=16384 };
-static Vertex vertices[VERTEX_MAX];
-static unsigned count, world_count;
+typedef struct { float m[16],eye[4],right[4],up[4],forward[4]; } Camera;
+typedef struct { float pose[4],motion[4],from[4],to[4]; } Object;
 static SDL_Window *surface;
 static SDL_GPUDevice *gpu;
 static SDL_GPUGraphicsPipeline *pipeline;
-static SDL_GPUBuffer *world_mesh,*live_mesh;
-static SDL_GPUTransferBuffer *transfer;
+static SDL_GPUBuffer *mesh;
 static SDL_GPUTexture *depth;
-static unsigned depth_w,depth_h;
-static int surface_w,surface_h, video;
+static RelayMeshes geometry;
+static unsigned depth_w,depth_h,logged_w,logged_h;
+static int surface_w,surface_h,video;
 static char diagnostic[256];
 const char *relay_video_error(void) { return diagnostic; }
 
-static float dot(V3 a,V3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
 static V3 v3(float x,float y,float z) { return (V3){x,y,z}; }
-static V3 plus(V3 p,V3 q,float f) { return v3(p.x+q.x*f,p.y+q.y*f,p.z+q.z*f); }
-static V3 unit(V3 p) {
-    float n=sqrtf(dot(p,p));
-    return n>.00001f ? v3(p.x/n,p.y/n,p.z/n) : v3(1,0,0);
-}
 static V3 cross(V3 a,V3 b) { return v3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x); }
-static unsigned shade(unsigned s,float k) {
-    unsigned r=(unsigned)(((s>>16)&255u)*k),g=(unsigned)(((s>>8)&255u)*k),b=(unsigned)((s&255u)*k);
-    return r<<16|g<<8|b;
-}
-static void vertex(V3 p,unsigned rgb) {
-    if (count>=VERTEX_MAX) return;
-    vertices[count++]=(Vertex){{p.x,p.y,p.z},{(unsigned char)(rgb>>16),(unsigned char)(rgb>>8),(unsigned char)rgb,255}};
-}
-static void gradient(V3 a,V3 b,V3 c,V3 d,unsigned low,unsigned high) {
-    if (count+6>VERTEX_MAX) return;
-    vertex(a,low);vertex(b,low);vertex(c,high);vertex(a,low);vertex(c,high);vertex(d,high);
-}
-static void quad(V3 a,V3 b,V3 c,V3 d,unsigned rgb) { gradient(a,b,c,d,rgb,rgb); }
-typedef struct { V3 origin; float c,s; } Pose;
-static V3 orient(Pose p,float x,float y,float z) {
-    return v3(p.origin.x+x*p.c-z*p.s,p.origin.y+y,p.origin.z+z*p.c+x*p.s);
-}
-static void part(Pose p,float x,float y,float z,float w,float h,float l,unsigned col) {
-    V3 a=orient(p,x,y,z),b=orient(p,x+w,y,z),c=orient(p,x+w,y,z+l),d=orient(p,x,y,z+l);
-    V3 e=orient(p,x,y+h,z),f=orient(p,x+w,y+h,z),g=orient(p,x+w,y+h,z+l),h1=orient(p,x,y+h,z+l);
-    quad(e,f,g,h1,col);
-    quad(a,b,f,e,shade(col,.80f));quad(b,c,g,f,shade(col,.60f));
-    quad(c,d,h1,g,shade(col,.68f));quad(d,a,e,h1,shade(col,.87f));
-    quad(a,b,c,d,shade(col,.54f));
-}
-static void box(float x,float y,float z,float w,float h,float l,unsigned col) {
-    part((Pose){{0,0,0},1,0},x,y,z,w,h,l,col);
-}
-static void floor_quad(float x,float y,float z,float w,float l,unsigned col) {
-    quad(v3(x,y,z),v3(x+w,y,z),v3(x+w,y,z+l),v3(x,y,z+l),col);
-}
-static void pole_disc(V3 center,float radius,unsigned col) {
-    for (int i=0;i<16;++i) {
-        float a=i*(2.f*PI_F/16.f),b=(i+1)*(2.f*PI_F/16.f);
-        vertex(center,col);
-        vertex(v3(center.x+cosf(a)*radius,center.y,center.z+sinf(a)*radius),col);
-        vertex(v3(center.x+cosf(b)*radius,center.y,center.z+sinf(b)*radius),col);
-    }
-}
-static void beam(V3 p,V3 q,float width,unsigned col) {
-    V3 d=unit(v3(q.x-p.x,q.y-p.y,q.z-p.z));
-    V3 side=unit(cross(d,v3(0,1,0))), up=unit(cross(side,d));
-    quad(plus(p,side,-width),plus(q,side,-width),plus(q,side,width),plus(p,side,width),col);
-    quad(plus(p,up,-width),plus(q,up,-width),plus(q,up,width),plus(p,up,width),col);
-}
-static void cover_model(Cover b) {
-    static const unsigned shell[]={0x5d8293,0x527981,0xb6976f,0x596a80};
-    static const unsigned lamp[]={0x9cfff4,0x78dfd3,0xffd899,0xbdd7ff};
-    float w=b.x1-b.x0,l=b.z1-b.z0;
-    unsigned color=shell[b.finish],sign=lamp[b.finish];
-    box(b.x0,0,b.z0,w,b.h-.13f,l,color);
-    box(b.x0,b.h-.13f,b.z0,w,.13f,l,b.finish==2 ? 0xd5ad7a : 0x809ba8);
-    float seam=fminf(.22f,w*.10f);
-    for (float x=b.x0+.22f; x+seam<b.x1; x+=.82f) {
-        box(x,.10f,b.z0-.004f,seam,b.h-.25f,.008f,shade(color,.75f));
-        box(x,.10f,b.z1-.004f,seam,b.h-.25f,.008f,shade(color,.75f));
-    }
-    if (w>.9f && b.h>1.1f) for (int side=0;side<2;++side) {
-        float z=side ? b.z1-.012f : b.z0-.012f;
-        box(b.x0+.19f,b.h-.49f,z,w-.38f,.30f,.024f,0x213645);
-        box(b.x0+.22f,b.h-.34f,z-.002f,w-.44f,.035f,.028f,sign);
-        for (int i=0;i<3;++i) box(b.x0+.27f+i*.139f,b.h-.445f,z-.008f,.073f,.049f,.039f,sign);
-    }
-}
-static void stage_model(void) {
-    count=0;
-    /* Mesh and palette are procedural and original, including every sign. */
-    floor_quad(-122,-1.42f,-122,244,244,0x254b65);
-    for (unsigned i=0;i<160;++i) {
-        float x=(float)((i*113u+17u)%174u)-87.f,z=(float)((i*71u+19u)%176u)-88.f;
-        if (fabsf(x)<16.f && fabsf(z)<22.f) continue;
-        floor_quad(x,-1.416f,z,.35f+(float)(i%11)*.29f,.036f+(float)(i%4)*.016f,i%3 ? 0x315c75 : 0x427888);
-    }
-    box(-15.25f,-.73f,-21.24f,30.5f,.73f,42.48f,0x344959);
-    for (int x=0;x<10;++x) for (int z=0;z<14;++z) {
-        unsigned grey=(unsigned)((x*41+z*17+x*z*13)%6);
-        floor_quad(-15.f+(float)x*3,.006f,-21.f+(float)z*3,2.98f,2.98f,0x506571u+grey*0x030302u);
-    }
-    for (int side=-1;side<=1;side+=2) {
-        float x=side<0?-15.28f:15.f,z=side<0?-21.28f:21.f;
-        box(x,0,-21.28f,.28f,.75f,42.56f,0x657d8b);
-        box(-15.f,0,z,30.f,.75f,.28f,0x607887);
-        box(x,.72f,-21.28f,.28f,.035f,42.56f,0xa1c2c5);
-        for (int i=0;i<19;++i) {
-            float k=-20.f+i*2.18f;
-            floor_quad(side*13.85f,.011f,k,.088f,1.01f,0xa0c4c0);
-            if (i%3==0) box(x-.036f,.79f,k,.35f,.21f,.35f,0xddf1cf);
-        }
-    }
-    for (int i=0;i<relay_cover_count;++i) cover_model(relay_cover[i]);
-    for (int side=-1;side<=1;side+=2) {
-        unsigned t=side>0 ? 0x76ebe3 : 0xffbd7b;
-        float z=side*20.35f;
-        for (int i=-2;i<=2;++i) {
-            float x=i*4.f;
-            floor_quad(x-.49f,.014f,side*17.0f-.49f,.98f,.98f,0x3a5466);
-            floor_quad(x-.50f,.016f,side*17.0f+.43f,1.0f,.064f,t);
-        }
-        for (int j=-1;j<=1;j+=2) {
-            box(j*10.4f-.23f,0,z-.23f,.46f,4.85f,.46f,0x41546a);
-            box(j*10.4f-.26f,3.99f,z-.26f,.52f,.16f,.52f,t);
-        }
-        box(-10.4f,4.48f,z-.16f,20.80f,.30f,.32f,0x516c81);
-        box(-3.6f,4.48f,z-.23f,7.20f,.074f,.46f,t);
-    }
-    /* An elevated radio array and pale ocean pylons define the skyline. */
-    box(-2.76f,3.6f,-.95f,4.42f,.19f,1.9f,0x325168);
-    box(-.48f,3.76f,-.18f,.24f,6.35f,.36f,0x405e73);
-    box(-4.45f,6.88f,-.24f,8.85f,.15f,.38f,0x416477);
-    box(-2.28f,8.44f,-.23f,4.56f,.12f,.32f,0x709ba4);
-    for (int i=-4;i<=4;++i)
-        box(i*.97f-.035f,6.84f,-.31f,.07f,.68f,.53f,i%2 ? 0x456677 : 0x81d4c8);
-    box(-.53f,9.99f,-.23f,.34f,.16f,.46f,0xffbc8d);
-    for (int side=-1;side<=1;side+=2) for (int i=0;i<7;++i) {
-        float x=side*(28.f+i*9.f),z=-28.f+i*3.f;
-        box(x,-1.43f,z,.79f,3.2f+(i%3)*1.5f,.79f,0x485c76);
-        box(x-.32f,1.61f+(i%3)*1.5f,z-.30f,1.43f,.24f,1.39f,0x70919d);
-    }
-    world_count=count;
-}
-static void robot(const Unit *u,float phase) {
-    unsigned body=u->team ? 0xeb9663 : 0x64c8c7, light=u->team ? 0xffd4a1 : 0xadfff6;
-    if (u->flash>.02f) body=0xfafbff;
-    static const unsigned plate=0x273a50;
-    Pose p={{u->x,0,u->z},cosf(u->yaw),sinf(u->yaw)};
-    float sway=.115f*sinf(phase*10.f+u->x*1.3f);
-    pole_disc(v3(u->x,.019f,u->z),.38f,0x344553);
-    part(p,-.24f,.87f,-.2f,.48f,.50f,.38f,body);
-    part(p,-.17f,1.34f,-.17f,.34f,.24f,.33f,plate);
-    part(p,-.137f,1.405f,-.184f,.274f,.071f,.034f,light);
-    part(p,-.087f,1.02f,-.22f,.174f,.154f,.05f,light);
-    for (int s=-1;s<=1;s+=2) {
-        part(p,s*.125f-.07f,.08f,-.11f+s*sway,.14f,.86f,.21f,plate);
-        part(p,s*.126f-.09f,.065f,-.19f+s*sway,.18f,.135f,.32f,body);
-        part(p,s*.285f-.065f,.82f,-.24f,.13f,.41f,.37f,plate);
-    }
-}
-static void build_live(const Arena *a,float seconds,V3 eye,V3 f,V3 right,int match) {
-    count=0;
-    if (!match) return;
-    for (int i=1;i<UNIT_MAX;++i) if (i%TEAM_MAX<a->per_team && a->units[i].hp>0)
-        robot(&a->units[i],seconds);
-    for (int i=0;i<PULSE_MAX;++i) {
-        const Pulse *p=&a->pulses[i];
-        if (p->life<=0.f) continue;
-        V3 start=p->origin; start.y-=.085f;
-        beam(start,p->end,p->hit?.029f:.016f,p->team ? 0xffb269 : 0x9efff7);
-        if (p->hit) box(p->end.x-.035f,p->end.y-.035f,p->end.z-.035f,.07f,.07f,.07f,0xffebb4);
-    }
-    if (a->units[0].hp>0 && !a->finished) {
-        V3 up=cross(right,f);
-        V3 h=plus(plus(plus(eye,f,.46f),right,.123f),up,-.18f);
-        Pose tool={h,cosf(a->units[0].yaw),sinf(a->units[0].yaw)};
-        part(tool,-.066f,-.04f,-.095f,.132f,.11f,.23f,0x344d61);
-        part(tool,-.052f,.067f,-.086f,.104f,.031f,.165f,0x73e8d8);
-        part(tool,-.045f,-.019f,-.129f,.09f,.064f,.057f,
-            a->feedback>.10f ? 0xd8fff3 : 0x67a7b2);
-    }
-}
-
-static SDL_GPUShader *shader(const char *entry,SDL_GPUShaderStage stage) {
-    Uint8 source[4096];
+static V3 add(V3 a,V3 b,float k) { return v3(a.x+b.x*k,a.y+b.y*k,a.z+b.z*k); }
+static float dot(V3 a,V3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+static void xyzw(float dst[4],V3 v,float w) { dst[0]=v.x;dst[1]=v.y;dst[2]=v.z;dst[3]=w; }
+static int read_shader(char **source,size_t *bytes) {
+    const size_t limit=32768u;
     FILE *f=fopen("Shaders/relay.metal","rb");
-    if (!f) { SDL_SetError("找不到 Shaders/relay.metal"); return NULL; }
-    size_t n=fread(source,1,sizeof source,f);
-    int failed=ferror(f); fclose(f);
-    if (failed || n==0 || n>=sizeof source) { SDL_SetError("着色器不可读"); return NULL; }
-    source[n]=0;
+    if (!f) return SDL_SetError("找不到 Shaders/relay.metal");
+    char *memory=(char *)malloc(limit+1);
+    if (!memory) { fclose(f);return SDL_SetError("着色器内存不足"); }
+    size_t n=fread(memory,1,limit+1,f);
+    int failed=ferror(f);fclose(f);
+    if (failed || n==0 || n>limit) { free(memory);return SDL_SetError("着色器不可读或超过大小限制"); }
+    memory[n]=0;*source=memory;*bytes=n;return 1;
+}
+static SDL_GPUShader *shader(const char *src,size_t n,const char *entry,SDL_GPUShaderStage stage) {
     SDL_GPUShaderCreateInfo info={0};
-    info.code=source; info.code_size=n; info.entrypoint=entry;
-    info.format=SDL_GPU_SHADERFORMAT_MSL; info.stage=stage;
-    info.num_uniform_buffers=stage==SDL_GPU_SHADERSTAGE_VERTEX ? 1u : 0u;
+    info.code=(const Uint8 *)src;info.code_size=n;info.entrypoint=entry;
+    info.format=SDL_GPU_SHADERFORMAT_MSL;info.stage=stage;
+    info.num_uniform_buffers=stage==SDL_GPU_SHADERSTAGE_VERTEX ? 2u : 0u;
     return SDL_CreateGPUShader(gpu,&info);
 }
-static int open_surface(int w,int h) {
-    surface=SDL_CreateWindow("潮汐中继",w,h,SDL_WINDOW_RESIZABLE);
-    if (!surface) return 0;
-    if (SDL_ClaimWindowForGPUDevice(gpu,surface)) { surface_w=w;surface_h=h;return 1; }
-    SDL_DestroyWindow(surface);surface=NULL;
-    return 0;
-}
-static int upload(SDL_GPUCommandBuffer *cmd,SDL_GPUBuffer *dest,unsigned n,int cycle) {
-    if (!n) return 1;
-    Uint32 size=n*(Uint32)sizeof(Vertex);
-    void *memory=SDL_MapGPUTransferBuffer(gpu,transfer,cycle!=0);
-    if (!memory) return 0;
-    memcpy(memory,vertices,size);
-    SDL_UnmapGPUTransferBuffer(gpu,transfer);
-    SDL_GPUCopyPass *pass=SDL_BeginGPUCopyPass(cmd);
-    if (!pass) return 0;
-    SDL_GPUTransferBufferLocation from={transfer,0};
-    SDL_GPUBufferRegion to={dest,0,size};
-    SDL_UploadToGPUBuffer(pass,&from,&to,cycle!=0);
-    SDL_EndGPUCopyPass(pass);
-    return 1;
-}
-static int publish_mesh(SDL_GPUBuffer *mesh,unsigned n,int cycle) {
-    if (!n) return 1;
-    SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(gpu);
-    if (!cmd) return 0;
-    if (!upload(cmd,mesh,n,cycle)) { SDL_CancelGPUCommandBuffer(cmd);return 0; }
-    return SDL_SubmitGPUCommandBuffer(cmd);
-}
-void relay_video_close(void) {
-    if (depth) SDL_ReleaseGPUTexture(gpu,depth);
-    if (world_mesh) SDL_ReleaseGPUBuffer(gpu,world_mesh);
-    if (live_mesh) SDL_ReleaseGPUBuffer(gpu,live_mesh);
-    if (transfer) SDL_ReleaseGPUTransferBuffer(gpu,transfer);
-    if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu,pipeline);
-    if (surface) { SDL_ReleaseWindowFromGPUDevice(gpu,surface);SDL_DestroyWindow(surface); }
-    if (gpu) SDL_DestroyGPUDevice(gpu);
-    if (video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
-    depth=NULL;world_mesh=NULL;live_mesh=NULL;transfer=NULL;pipeline=NULL;surface=NULL;gpu=NULL;video=0;
-    depth_w=depth_h=0;
-}
 static int setup_pipeline(void) {
-    SDL_GPUShader *v=shader("relayVertex",SDL_GPU_SHADERSTAGE_VERTEX);
-    if (!v) return 0;
-    SDL_GPUShader *f=shader("relayFragment",SDL_GPU_SHADERSTAGE_FRAGMENT);
-    if (!f) { SDL_ReleaseGPUShader(gpu,v);return 0; }
-    SDL_GPUVertexAttribute inputs[2]={{0,0,SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,0},
-        {1,0,SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM,12}};
-    SDL_GPUVertexBufferDescription binding={0,(Uint32)sizeof(Vertex),SDL_GPU_VERTEXINPUTRATE_VERTEX,0};
+    char *src=NULL;size_t n=0;
+    if (!read_shader(&src,&n)) return 0;
+    SDL_GPUShader *v=shader(src,n,"relayVertex",SDL_GPU_SHADERSTAGE_VERTEX);
+    SDL_GPUShader *f=v ? shader(src,n,"relayFragment",SDL_GPU_SHADERSTAGE_FRAGMENT) : NULL;
+    free(src);
+    if (!f) { if (v) SDL_ReleaseGPUShader(gpu,v);return 0; }
+    SDL_GPUVertexAttribute inputs[]={
+        {0,0,SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,offsetof(RelayVertex,pos)},
+        {1,0,SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM,offsetof(RelayVertex,rgb)},
+        {2,0,SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,offsetof(RelayVertex,oct)}
+    };
+    SDL_GPUVertexBufferDescription binding={0,sizeof(RelayVertex),SDL_GPU_VERTEXINPUTRATE_VERTEX,0};
     SDL_GPUColorTargetDescription color={.format=SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM};
+    color.blend_state=(SDL_GPUColorTargetBlendState){
+        .src_color_blendfactor=SDL_GPU_BLENDFACTOR_SRC_ALPHA,.dst_color_blendfactor=SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        .color_blend_op=SDL_GPU_BLENDOP_ADD,.src_alpha_blendfactor=SDL_GPU_BLENDFACTOR_ONE,
+        .dst_alpha_blendfactor=SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,.alpha_blend_op=SDL_GPU_BLENDOP_ADD,.enable_blend=true
+    };
     SDL_GPUGraphicsPipelineCreateInfo info={0};
     info.vertex_shader=v;info.fragment_shader=f;info.primitive_type=SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.vertex_input_state=(SDL_GPUVertexInputState){&binding,1,inputs,2};
+    info.vertex_input_state=(SDL_GPUVertexInputState){&binding,1,inputs,3};
     info.rasterizer_state.enable_depth_clip=true;
     info.depth_stencil_state.enable_depth_test=true;info.depth_stencil_state.enable_depth_write=true;
     info.depth_stencil_state.compare_op=SDL_GPU_COMPAREOP_LESS;
-    info.target_info=(SDL_GPUGraphicsPipelineTargetInfo){&color,1,SDL_GPU_TEXTUREFORMAT_D32_FLOAT,true};
+    info.target_info=(SDL_GPUGraphicsPipelineTargetInfo){
+        .color_target_descriptions=&color,.num_color_targets=1,
+        .depth_stencil_format=SDL_GPU_TEXTUREFORMAT_D32_FLOAT,.has_depth_stencil_target=true
+    };
     pipeline=SDL_CreateGPUGraphicsPipeline(gpu,&info);
     SDL_ReleaseGPUShader(gpu,f);SDL_ReleaseGPUShader(gpu,v);
     return pipeline!=NULL;
+}
+static int upload_geometry(void) {
+    Uint64 start=SDL_GetTicksNS();
+    RelayVertex *vertices=(RelayVertex *)malloc(MESH_CAPACITY*sizeof *vertices);
+    if (!vertices) return SDL_SetError("场景几何内存不足");
+    geometry=relay_make_meshes(vertices,MESH_CAPACITY);
+    Uint32 size=(geometry.effect.first+geometry.effect.count)*(Uint32)sizeof(RelayVertex);
+    if (!size) { free(vertices);return SDL_SetError("场景几何超过预算"); }
+    SDL_GPUBufferCreateInfo a={SDL_GPU_BUFFERUSAGE_VERTEX,size,0};
+    SDL_GPUTransferBufferCreateInfo b={SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,size,0};
+    mesh=SDL_CreateGPUBuffer(gpu,&a);
+    SDL_GPUTransferBuffer *transfer=mesh ? SDL_CreateGPUTransferBuffer(gpu,&b) : NULL;
+    if (!transfer) { free(vertices);return 0; }
+    void *dst=SDL_MapGPUTransferBuffer(gpu,transfer,false);
+    if (!dst) { free(vertices);SDL_ReleaseGPUTransferBuffer(gpu,transfer);return 0; }
+    memcpy(dst,vertices,size);
+    free(vertices);
+    SDL_UnmapGPUTransferBuffer(gpu,transfer);
+    SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(gpu);
+    SDL_GPUCopyPass *copy=cmd ? SDL_BeginGPUCopyPass(cmd) : NULL;
+    int ok=0;
+    if (copy) {
+        SDL_GPUTransferBufferLocation from={transfer,0};
+        SDL_GPUBufferRegion to={mesh,0,size};
+        SDL_UploadToGPUBuffer(copy,&from,&to,false);
+        SDL_EndGPUCopyPass(copy);
+        ok=SDL_SubmitGPUCommandBuffer(cmd);
+    } else if (cmd) SDL_CancelGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(gpu,transfer);
+    if (ok) printf("RELAY geometry immutable=%u bytes=%.0f build-upload-ms=%.2f\n",size/(unsigned)sizeof(RelayVertex),
+        (double)size,(double)(SDL_GetTicksNS()-start)/1000000.);
+    return ok;
+}
+static SDL_Window *make_window(int w,int h) {
+    return SDL_CreateWindow("潮汐中继",w,h,SDL_WINDOW_RESIZABLE);
+}
+void relay_video_close(void) {
+    if (depth) SDL_ReleaseGPUTexture(gpu,depth);
+    if (mesh) SDL_ReleaseGPUBuffer(gpu,mesh);
+    if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu,pipeline);
+    if (surface) {
+        if (gpu) SDL_ReleaseWindowFromGPUDevice(gpu,surface);
+        SDL_DestroyWindow(surface);
+    }
+    if (gpu) SDL_DestroyGPUDevice(gpu);
+    if (video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    depth=NULL;mesh=NULL;pipeline=NULL;surface=NULL;gpu=NULL;video=0;depth_w=depth_h=logged_w=logged_h=0;
 }
 int relay_video_open(int w,int h) {
     if (surface) return 1;
     const char *step="SDL_Init";
     if (!SDL_Init(SDL_INIT_VIDEO)) goto fail;
     video=1;
-    step="CCDUI 嵌入"; if (!ccd_sdl_use_ccdui()) goto fail;
-    step="Metal 设备"; if (!(gpu=SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL,false,NULL))) goto fail;
-    step="画面窗口"; if (!open_surface(w,h)) goto fail;
-    step="Metal 管线"; if (!setup_pipeline()) goto fail;
-    stage_model();
-    {
-        step="GPU 缓冲区";
-        SDL_GPUBufferCreateInfo wcfg={SDL_GPU_BUFFERUSAGE_VERTEX,world_count*(Uint32)sizeof(Vertex),0};
-        SDL_GPUBufferCreateInfo dcfg={SDL_GPU_BUFFERUSAGE_VERTEX,(Uint32)sizeof(vertices),0};
-        SDL_GPUTransferBufferCreateInfo tcfg={SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,(Uint32)sizeof(vertices),0};
-        world_mesh=SDL_CreateGPUBuffer(gpu,&wcfg);live_mesh=SDL_CreateGPUBuffer(gpu,&dcfg);
-        transfer=SDL_CreateGPUTransferBuffer(gpu,&tcfg);
-        if (!world_mesh || !live_mesh || !transfer) goto fail;
-        step="初始场地提交";
-        if (!publish_mesh(world_mesh,world_count,0)) goto fail;
-    }
+    step="CCDUI 嵌入";if (!ccd_sdl_use_ccdui()) goto fail;
+    step="Metal 设备";if (!(gpu=SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL,false,NULL))) goto fail;
+    step="渲染窗口";
+    surface=make_window(w,h);
+    if (!surface || !SDL_ClaimWindowForGPUDevice(gpu,surface)) goto fail;
+    surface_w=w;surface_h=h;
+    step="Metal 管线";if (!setup_pipeline()) goto fail;
+    step="静态几何上传";if (!upload_geometry()) goto fail;
+    diagnostic[0]=0;
     return 1;
 fail:
     snprintf(diagnostic,sizeof diagnostic,"%s：%s",step,SDL_GetError());
@@ -294,11 +148,44 @@ fail:
 int relay_video_resize(int w,int h) {
     if (!surface || w<1 || h<1) return 0;
     if (w==surface_w && h==surface_h) return 1;
-    if (SDL_SetWindowSize(surface,w,h)) { surface_w=w;surface_h=h;return 1; }
-    SDL_ReleaseWindowFromGPUDevice(gpu,surface);
-    SDL_DestroyWindow(surface);
-    surface=NULL;
-    return open_surface(w,h);
+    const char *driver=SDL_GetCurrentVideoDriver();
+    if ((!driver || strcmp(driver,"ccd")!=0) && SDL_SetWindowSize(surface,w,h)) {
+        surface_w=w;surface_h=h;return 1;
+    }
+    /* CCD has no SetWindowSize backend. Generic SDL may still return true,
+       although the remote GPU surface remains unchanged. Recreate it. */
+    SDL_Window *replacement=make_window(w,h);
+    SDL_Window *previous=surface;
+    if (!replacement) {
+        /* Some host configurations allow just one SDL surface. Do not tear
+           down the game state or the GPU resources when re-opening. */
+        SDL_ReleaseWindowFromGPUDevice(gpu,previous);
+        SDL_DestroyWindow(previous);
+        surface=NULL;
+        replacement=make_window(w,h);
+        if (replacement && SDL_ClaimWindowForGPUDevice(gpu,replacement)) {
+            surface=replacement;surface_w=w;surface_h=h;return 1;
+        }
+        if (replacement) SDL_DestroyWindow(replacement);
+        previous=make_window(surface_w,surface_h);
+        if (previous) {
+            if (SDL_ClaimWindowForGPUDevice(gpu,previous)) surface=previous;
+            else SDL_DestroyWindow(previous);
+        }
+        return 0;
+    }
+    SDL_ReleaseWindowFromGPUDevice(gpu,previous);
+    if (!SDL_ClaimWindowForGPUDevice(gpu,replacement)) {
+        SDL_DestroyWindow(replacement);
+        if (!SDL_ClaimWindowForGPUDevice(gpu,previous)) {
+            SDL_DestroyWindow(previous);
+            surface=NULL;
+        }
+        return 0;
+    }
+    surface=replacement;surface_w=w;surface_h=h;
+    SDL_DestroyWindow(previous);
+    return 1;
 }
 static int want_depth(unsigned w,unsigned h) {
     if (depth && w==depth_w && h==depth_h) return 1;
@@ -308,58 +195,118 @@ static int want_depth(unsigned w,unsigned h) {
     SDL_GPUTexture *next=SDL_CreateGPUTexture(gpu,&info);
     if (!next) return 0;
     if (depth) SDL_ReleaseGPUTexture(gpu,depth);
-    depth=next;depth_w=w;depth_h=h;
-    return 1;
+    depth=next;depth_w=w;depth_h=h;return 1;
 }
-static void view_projection(float *m,V3 eye,V3 f,V3 s,V3 u,float aspect) {
+static Camera view_camera(V3 eye,V3 f,V3 s,V3 u,float aspect,float time) {
+    Camera out={0};
     float view[16]={s.x,u.x,-f.x,0,s.y,u.y,-f.y,0,s.z,u.z,-f.z,0,-dot(s,eye),-dot(u,eye),dot(f,eye),1};
-    const float near=.045f,far=136.f;
-    /* Preserve usable horizontal view in narrow editor panes. */
-    const float y=fminf(1.46f,1.24f*aspect);
-    float pr[16]={y/aspect,0,0,0,0,y,0,0,0,0,far/(near-far),-1,0,0,near*far/(near-far),0};
-    for (int c=0;c<4;++c) for (int r=0;r<4;++r) {
-        m[c*4+r]=0.f;
-        for (int j=0;j<4;++j) m[c*4+r]+=pr[j*4+r]*view[c*4+j];
+    const float near=.048f,far=252.f;
+    const float y=fminf(1.46f,1.24f*aspect),x=y/aspect;
+    float pr[16]={x,0,0,0,0,y,0,0,0,0,far/(near-far),-1,0,0,near*far/(near-far),0};
+    for (int c=0;c<4;++c) for (int r=0;r<4;++r)
+        for (int j=0;j<4;++j) out.m[c*4+r]+=pr[j*4+r]*view[c*4+j];
+    xyzw(out.eye,eye,time);xyzw(out.right,s,1.f/x);xyzw(out.up,u,1.f/y);xyzw(out.forward,f,0.f);
+    return out;
+}
+static void draw(SDL_GPUCommandBuffer *cmd,SDL_GPURenderPass *pass,RelaySpan part,const Object *object) {
+    SDL_PushGPUVertexUniformData(cmd,1,object,sizeof *object);
+    SDL_DrawGPUPrimitives(pass,part.count,1,part.first,0);
+}
+static int in_view(const Unit *u,V3 eye,V3 f,V3 right,V3 up,const Camera *camera) {
+    /* The radius covers the full falling pose and ground shadow. Keep
+       straddling characters visible; reject only spheres fully outside. */
+    V3 at=v3(u->x-eye.x,.87f-eye.y,u->z-eye.z);
+    float z=dot(at,f);
+    float x=camera->right[3],y=camera->up[3],radius=1.68f;
+    return z>=-radius && fabsf(dot(at,right))<=z*x+radius*(1.f+x) &&
+        fabsf(dot(at,up))<=z*y+radius*(1.f+y);
+}
+static void effects(const Arena *a,SDL_GPUCommandBuffer *cmd,SDL_GPURenderPass *pass) {
+    /* Bounded, short-lived crosses. No transfer buffer and no particle
+       allocation in the frame loop. Draw only currently visible state. */
+    for (unsigned i=0;i<PULSE_MAX;++i) {
+        const Pulse *p=&a->pulses[i];
+        if (p->life<=0.f) continue;
+        float age=(p->hit?.26f:.115f)-p->life;
+        V3 from=p->origin,delta=add(p->end,from,-1.f);from.y-=.105f;
+        Object sample={0};
+        if (age<.084f && dot(delta,delta)>.002f) {
+            xyzw(sample.from,add(from,delta,relay_clamp(0.f,age*12.f,.77f)),p->team ? -1.f:1.f);
+            xyzw(sample.to,p->end,.014f+.010f*(1.f-age/.084f));
+            draw(cmd,pass,geometry.effect,&sample);
+        }
+        if (!p->hit) continue;
+        float st=relay_clamp(0.f,age/.26f,1.f),power=1.f-st;
+        for (int k=0;k<(p->elimination?4:2);++k) {
+            float angle=(float)k*2.39996f+(float)i*.81f;
+            V3 v=v3(cosf(angle),.90f+(float)k*.12f,sinf(angle));
+            V3 at=add(p->end,v,age*(p->elimination?3.2f:1.44f));
+            at.y-=age*age*3.1f;
+            xyzw(sample.from,at,p->team?-1.f:1.f);
+            xyzw(sample.to,add(at,v,.055f+power*.112f),.012f+.018f*power);
+            draw(cmd,pass,geometry.effect,&sample);
+        }
     }
 }
 int relay_video_frame(const Arena *a,float yaw,float pitch,int match) {
-    if (!surface) return 0;
+    if (!surface) return RELAY_FRAME_ERROR;
     V3 eye=v3(a->units[0].x,EYE_Y,a->units[0].z);
-    if (!match) { eye=v3(13.f,6.4f,21.f);yaw=-.43f;pitch=-.25f; }
-    if (match && a->units[0].hp<=0) eye.y=.77f;
+    const float tm=(float)(SDL_GetTicks()%480000u)*.001f;
+    if (!match) {
+        /* Original venue, live 3D, not a flat loading backdrop. */
+        eye=v3(12.75f+sinf(tm*.18f)*1.4f,4.2f,23.8f);
+        yaw=-.38f;pitch=-.125f;
+    }
+    if (match && a->units[0].hp<=0) eye.y=.84f;
     V3 f=pulse_direction(yaw,pitch),right=v3(cosf(yaw),0,sinf(yaw)),up=cross(right,f);
-    build_live(a,(float)(SDL_GetTicks()%100000u)*.001f,eye,f,right,match);
-    /* The CCD backend has a separate copy submission: swapchain acquisition
-       rejects pending copies and cannot be followed by a copy pass. */
-    if (!publish_mesh(live_mesh,count,1)) return 0;
     SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(gpu);
-    if (!cmd) return 0;
+    if (!cmd) return RELAY_FRAME_ERROR;
     SDL_GPUTexture *swap=NULL;
     Uint32 w=0,h=0;
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd,surface,&swap,&w,&h)) { SDL_CancelGPUCommandBuffer(cmd);return 0; }
-    if (!swap || !w || !h) return SDL_SubmitGPUCommandBuffer(cmd);
-    if (!want_depth(w,h)) {
-        SDL_SubmitGPUCommandBuffer(cmd);return 0;
+    if (!SDL_AcquireGPUSwapchainTexture(cmd,surface,&swap,&w,&h)) {
+        SDL_CancelGPUCommandBuffer(cmd);return RELAY_FRAME_ERROR;
     }
-    float matrix[16];
-    view_projection(matrix,eye,f,right,up,(float)w/(float)h);
+    if (!swap || !w || !h) return SDL_SubmitGPUCommandBuffer(cmd) ? RELAY_FRAME_SKIPPED : RELAY_FRAME_ERROR;
+    if (w!=logged_w || h!=logged_h) {
+        printf("RELAY backing drawable=%ux%u\n",(unsigned)w,(unsigned)h);
+        logged_w=w;logged_h=h;
+    }
+    if (!want_depth(w,h)) { SDL_SubmitGPUCommandBuffer(cmd);return RELAY_FRAME_ERROR; }
+    Camera camera=view_camera(eye,f,right,up,(float)w/(float)h,tm);
     SDL_GPUColorTargetInfo color={0};
     color.texture=swap;color.load_op=SDL_GPU_LOADOP_CLEAR;color.store_op=SDL_GPU_STOREOP_STORE;
-    color.clear_color=(SDL_FColor){.275f,.403f,.521f,1.f};
+    color.clear_color=(SDL_FColor){.24f,.33f,.39f,1.f};
     SDL_GPUDepthStencilTargetInfo z={0};
-    z.texture=depth;z.clear_depth=1.f;z.load_op=SDL_GPU_LOADOP_CLEAR;z.store_op=SDL_GPU_STOREOP_DONT_CARE;
-    z.stencil_load_op=SDL_GPU_LOADOP_DONT_CARE;z.stencil_store_op=SDL_GPU_STOREOP_DONT_CARE;
+    z.texture=depth;z.clear_depth=1;z.load_op=SDL_GPU_LOADOP_CLEAR;z.store_op=SDL_GPU_STOREOP_DONT_CARE;
+    z.stencil_load_op=SDL_GPU_LOADOP_DONT_CARE;
     SDL_GPURenderPass *pass=SDL_BeginGPURenderPass(cmd,&color,1,&z);
-    if (!pass) { SDL_SubmitGPUCommandBuffer(cmd);return 0; }
+    if (!pass) { SDL_SubmitGPUCommandBuffer(cmd);return RELAY_FRAME_ERROR; }
     SDL_BindGPUGraphicsPipeline(pass,pipeline);
-    SDL_PushGPUVertexUniformData(cmd,0,matrix,sizeof matrix);
-    SDL_GPUBufferBinding b={world_mesh,0};
+    SDL_PushGPUVertexUniformData(cmd,0,&camera,sizeof camera);
+    SDL_GPUBufferBinding b={mesh,0};
     SDL_BindGPUVertexBuffers(pass,0,&b,1);
-    SDL_DrawGPUPrimitives(pass,world_count,1,0,0);
-    if (count) {
-        b.buffer=live_mesh;SDL_BindGPUVertexBuffers(pass,0,&b,1);
-        SDL_DrawGPUPrimitives(pass,count,1,0,0);
+    const Object empty={0};
+    draw(cmd,pass,geometry.environment,&empty);
+    if (match) {
+        for (int i=1;i<UNIT_MAX;++i) {
+            if (i%TEAM_MAX>=a->per_team) continue;
+            const Unit *u=&a->units[i];
+            float death=u->hp>0.f?0.f:1.f+RESPAWN_SECONDS-u->spawn;
+            if (death>1.f+ELIMINATION_SECONDS || !in_view(u,eye,f,right,up,&camera)) continue;
+            const Object obj={{u->x,u->z,cosf(u->yaw),sinf(u->yaw)},
+                {u->gait,u->pace,u->team ? -1.f:1.f,death},
+                {u->flash,u->recoil,0,0},{0}};
+            draw(cmd,pass,geometry.robot,&obj);
+        }
+        if (a->units[0].hp>0 && !a->finished) {
+            Object tool={0};
+            tool.from[0]=a->units[0].gait;
+            tool.from[1]=a->units[0].recoil;
+            tool.from[2]=a->units[0].pace;
+            draw(cmd,pass,geometry.tool,&tool);
+        }
+        effects(a,cmd,pass);
     }
     SDL_EndGPURenderPass(pass);
-    return SDL_SubmitGPUCommandBuffer(cmd);
+    return SDL_SubmitGPUCommandBuffer(cmd) ? RELAY_FRAME_READY : RELAY_FRAME_ERROR;
 }
