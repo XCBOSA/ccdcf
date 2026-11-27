@@ -2,7 +2,7 @@
 #define RELAY_ARENA_H
 #include <stdint.h>
 
-enum { TEAM_MAX=10, UNIT_MAX=20, PULSE_MAX=36, SECONDS=240, SCORE_GOAL=35, GRID_X=30, GRID_Z=42 };
+enum { TEAM_MAX=99, UNIT_MAX=198, PULSE_MAX=36, SECONDS=240, SCORE_DEFAULT=35, GRID_X=30, GRID_Z=42 };
 #define RESPAWN_SECONDS 2.25f
 #define ELIMINATION_SECONDS 1.16f
 #define ARENA_X 15.f
@@ -24,7 +24,7 @@ typedef struct {
     Unit units[UNIT_MAX];
     Pulse pulses[PULSE_MAX];
     unsigned rng, pulse_cursor, player_shots, player_hits, player_points, downs, bot_shots, bot_hits;
-    int per_team, teams[2], finished, winner, last_hit;
+    int per_team, score_goal, teams[2], finished, winner, last_hit;
     float left, feedback, confirmed, damage, finish_age;
     Difficulty mode;
 } Arena;
@@ -34,7 +34,7 @@ extern const Cover relay_cover[];
 extern const unsigned relay_cover_count;
 float relay_clamp(float lo,float n,float hi);
 void arena_prepare(void);
-void arena_begin(Arena *a,int per_team,Difficulty mode,uint32_t seed);
+void arena_begin(Arena *a,int per_team,int score_goal,Difficulty mode,uint32_t seed);
 void arena_tick(Arena *a,Pilot u,float dt);
 V3 pulse_direction(float yaw,float pitch);
 float arena_trace_wall(V3 begin,V3 ray,float limit);

@@ -16,7 +16,7 @@ static Arena arena;
 static Unit previous[UNIT_MAX];
 static Pilot stick;
 static Screen screen;
-static int next_count=TEAM_MAX, width=START_W,height=START_H,drawW,drawH,fail_streak;
+static int next_count=10, next_goal=SCORE_DEFAULT, width=START_W,height=START_H,drawW,drawH,fail_streak;
 static Difficulty next_mode=STANDARD;
 static Uint64 last,frame_time,hud_time,resize_time,pressed_until,start_ns,last_present;
 static unsigned frame_ms[64],work_ms[64],frames,submitted,missed;
@@ -172,7 +172,7 @@ static void enter_play(AutoTree root,AutoTree sender) {
     show_page(root);
 }
 static void prepare_match(void) {
-    arena_begin(&arena,next_count,next_mode,(uint32_t)SDL_GetTicksNS());
+    arena_begin(&arena,next_count,next_goal,next_mode,(uint32_t)SDL_GetTicksNS());
     memcpy(previous,arena.units,sizeof previous);
     reported_aim=reported_controls=looked_up=0;last_total=0;
     accumulator=0;last=0;hud_time=0;last_present=0;
@@ -206,6 +206,8 @@ static void setup_values(AutoTree root) {
     char caption[100];
     snprintf(caption,sizeof caption,"%d 对 %d   ·   %d 名人机",next_count,next_count,2*next_count-1);
     ccd_ui_id(root,"relaySizeReadout").text=caption;
+    snprintf(caption,sizeof caption,"先到 %d 击杀",next_goal);
+    ccd_ui_id(root,"relayGoalReadout").text=caption;
     static char ids[][18]={"relayEasyLabel","relayNormalLabel","relayHardLabel"};
     for (int i=0;i<MODE_COUNT;++i) {
         AutoTree item=ccd_ui_id(root,ids[i]);
@@ -215,6 +217,19 @@ static void setup_values(AutoTree root) {
 }
 static void minus_count(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP && next_count>1) { --next_count;setup_values(root); } }
 static void plus_count(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP && next_count<TEAM_MAX) { ++next_count;setup_values(root); } }
+static void goal_changed(AutoTree root,AutoTree sender) {
+    if (screen!=SETUP) return;
+    const char *text=(const char *)sender.text;
+    if (!text || !*text) return;
+    int value=0;
+    for (const char *p=text;*p;++p) {
+        if (*p<'0' || *p>'9') return;
+        value=value*10+(*p-'0');
+        if (value>999) { value=999;sender.text="999";break; }
+    }
+    if (value<1) { value=1;sender.text="1"; }
+    next_goal=value;setup_values(root);
+}
 static void easy(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP) { next_mode=TRAINING;setup_values(root); } }
 static void normal(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP) { next_mode=STANDARD;setup_values(root); } }
 static void hard(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP) { next_mode=VETERAN;setup_values(root); } }
@@ -281,7 +296,7 @@ static void fit(AutoTree root) {
         AutoTree shade=ccd_ui_id(root,"relayShade");shade.width=width;shade.height=height;
         AutoTree shade_rect=ccd_ui_id(root,"relayShadeRect");shade_rect.width=width;shade_rect.height=height;
         int panel_w=width>352 ? 332 : width-18;
-        int target_h=screen==SETUP || screen==STARTING ? 366 : screen==RESULT ? 306 : screen==PAUSE ? 256 : 292;
+        int target_h=screen==SETUP || screen==STARTING ? 430 : screen==RESULT ? 306 : screen==PAUSE ? 256 : 292;
         AutoTree scroll=ccd_ui_id(root,"relayCardScroll");
         scroll.width=panel_w;scroll.height=height-16<target_h ? height-16 : target_h;
         ccd_ui_id(root,"relayMenuCard").width=panel_w;
@@ -322,6 +337,17 @@ static void show_page(AutoTree root) {
         tree_array_append(sizes,action("relayPlus","＋",42,"#294256","#E5F3F7",&plus_count));
         AutoTree size_row=hstack(sizes);size_row.spacing=9;
         tree_array_append(body,size_row);
+        char goal_text[16];snprintf(goal_text,sizeof goal_text,"%d",next_goal);
+        AutoTree goal_label=words("击杀目标",14,"#C2E7D4");
+        AutoTree goal_entry=input("1–999");goal_entry.id="relayGoalInput";
+        goal_entry.text=goal_text;goal_entry.width=100;goal_entry.height=42;
+        goal_entry.fontSize=18;goal_entry.color="#EDF8FC";goal_entry.colorbg="#294256";
+        goal_entry.cornerRadius=8;goal_entry.action=&goal_changed;
+        AutoTree goal_readout=words("",14,"#EDF8FC");goal_readout.id="relayGoalReadout";
+        AutoTree goal_row=tree_newarr();tree_array_append(goal_row,goal_label);
+        tree_array_append(goal_row,goal_entry);tree_array_append(goal_row,goal_readout);
+        AutoTree goal_options=hstack(goal_row);goal_options.spacing=9;
+        tree_array_append(body,goal_options);
         AutoTree modes=tree_newarr();
         tree_array_append(modes,action("relayEasy","练习",66,"#294256","#DBEDF5",&easy));
         tree_array_append(modes,action("relayNormal","标准",66,"#294256","#DBEDF5",&normal));
@@ -331,7 +357,7 @@ static void show_page(AutoTree root) {
         if (screen==STARTING) tree_array_append(body,chip("relayDeploying","正在进入对战…",218,44,15,"#28483D","#BEE3D0"));
         else tree_array_append(body,action("relayStart","开始对战",220,"#B8D8BD","#172920",&enter_play));
         tree_array_append(body,words("左摇杆移动   /   右侧拖动瞄准",12,"#C8D3CD"));
-        tree_array_append(body,words("左侧或右下开火   /   35 分或四分钟决胜",12,"#C8D3CD"));
+        tree_array_append(body,words("左侧或右下开火   /   先到设定击杀数或四分钟决胜",12,"#C8D3CD"));
     } else if (screen==PAUSE) {
         tree_array_append(body,words("对战暂停",21,"#ECFAFF"));
         tree_array_append(body,action("relayResume","继续对战",218,"#91F0DB","#132C41",&resume_play));

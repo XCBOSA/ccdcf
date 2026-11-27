@@ -117,18 +117,22 @@ void arena_prepare(void) {
 static void reset_unit(Arena *a,int i,int first) {
     Unit *u=&a->units[i];
     int team=i/TEAM_MAX, slot=i%TEAM_MAX;
-    /* Give teammates distinct pads; put the human at the centre front. */
-    static const float column[]={0,-4,4,-8,8,0,-4,4,-8,8};
-    float z=(slot<5 ? 17.0f : 19.4f)*(team ? -1.f : 1.f);
+    /* Spread up to 99 teammates over the end deck. Keep the human at centre. */
+    int pad=slot ? slot-1 : 0;
+    int column=slot ? pad%15 : 7;
+    int row=slot ? pad/15 : 0;
+    float x=slot ? -13.3f+(float)column*(26.6f/14.f) : 0.f;
+    float z=(slot ? 16.25f+(float)row*.66f : 17.f)*(team ? -1.f : 1.f);
     int serial=u->serial+1;
-    *u=(Unit){.x=column[slot],.z=z,.yaw=team ? PI_F : 0.f,.walk_yaw=team ? PI_F : 0.f,
+    *u=(Unit){.x=x,.z=z,.yaw=team ? PI_F : 0.f,.walk_yaw=team ? PI_F : 0.f,
         .hp=100.f,.display_hp=100.f,.energy=100.f,
         .shot=(float)slot*.034f,.shield=first ? .55f : 1.35f,.decision=(float)slot*.025f,
         .team=team,.mark=-1,.serial=serial};
 }
-void arena_begin(Arena *a,int per_team,Difficulty mode,uint32_t seed) {
+void arena_begin(Arena *a,int per_team,int score_goal,Difficulty mode,uint32_t seed) {
     memset(a,0,sizeof *a);
     a->per_team=per_team<1 ? 1 : per_team>TEAM_MAX ? TEAM_MAX : per_team;
+    a->score_goal=score_goal<1 ? 1 : score_goal>999 ? 999 : score_goal;
     a->mode=(unsigned)mode<MODE_COUNT ? mode : STANDARD;
     a->rng=seed ? seed : 1u;
     a->left=SECONDS;
@@ -306,7 +310,7 @@ void arena_tick(Arena *a,Pilot input,float dt) {
             if (input.fire && u->shot<=0 && u->energy>=20.f)
                 fire(a,0,input.yaw,relay_clamp(-1.35f,input.pitch,1.35f));
         }
-        if (a->teams[0]>=SCORE_GOAL || a->teams[1]>=SCORE_GOAL) break;
+        if (a->teams[0]>=a->score_goal || a->teams[1]>=a->score_goal) break;
     }
     separate(a);
     for (int i=0;i<UNIT_MAX;++i) if (enabled(a,i)) {
@@ -325,7 +329,7 @@ void arena_tick(Arena *a,Pilot input,float dt) {
         }
         u->gait=remainderf(u->gait+direction*distance*(2.f*PI_F/relay_step_length(u->pace)),2.f*PI_F);
     }
-    if (a->left<=0 || a->teams[0]>=SCORE_GOAL || a->teams[1]>=SCORE_GOAL) {
+    if (a->left<=0 || a->teams[0]>=a->score_goal || a->teams[1]>=a->score_goal) {
         a->finished=1;
         a->winner=a->teams[0]==a->teams[1] ? -1 : a->teams[0]>a->teams[1] ? 0 : 1;
     }
