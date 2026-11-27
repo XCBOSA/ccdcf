@@ -1,4 +1,5 @@
 #include "../Contents/arena.h"
+#include "../Contents/art.h"
 #include "../Contents/mesh.h"
 #include <math.h>
 #include <stdio.h>
@@ -14,13 +15,32 @@ static void practice_corner(Arena *a) {
     Unit *target=&a->units[TEAM_MAX];
     target->x=0.f;target->z=10.f;target->shield=0.f;target->shot=200.f;
 }
+static void art_asset(const char *path,unsigned width,unsigned height) {
+    uint8_t *pixels=malloc((size_t)width*(height+1)*4);
+    CHECK(pixels);
+    CHECK(relay_read_rgb(path,pixels,width,height));
+    for (size_t i=0;i<(size_t)width*height;++i) CHECK(pixels[i*4+3]==255);
+    FILE *raw=fopen(path,"rb");
+    CHECK(raw);
+    for (int i=0;i<3;++i) CHECK(fgetc(raw)==pixels[i]);
+    CHECK(fclose(raw)==0);
+    CHECK(!relay_read_rgb(path,pixels,width,height-1)); /* extra bytes */
+    CHECK(!relay_read_rgb(path,pixels,width,height+1)); /* truncated */
+    CHECK(!relay_read_rgb(path,pixels,4096,height));    /* invalid format */
+    CHECK(!relay_read_rgb("Contents/Assets/missing.rgb",pixels,width,height));
+    free(pixels);
+}
 int main(void) {
+    art_asset("Contents/" RELAY_SKY_ASSET,RELAY_SKY_W,RELAY_SKY_H);
+    art_asset("Contents/" RELAY_ATLAS_ASSET,RELAY_ATLAS_W,RELAY_ATLAS_H);
     RelayVertex *storage=malloc(MESH_CAPACITY*sizeof *storage);
     CHECK(storage);
     RelayMeshes vertices=relay_make_meshes(storage,MESH_CAPACITY);
     unsigned end=vertices.effect.first+vertices.effect.count;
     CHECK(vertices.environment.count>10000 && vertices.robot.count>1200 && vertices.tool.count>300);
     CHECK(vertices.environment.count==vertices.robot.first && vertices.effect.count==12 && end<=MESH_CAPACITY);
+    CHECK(vertices.shadow_casters.first==9 &&
+          vertices.shadow_casters.first+vertices.shadow_casters.count==vertices.environment.count);
     for (unsigned i=0;i<end;++i) {
         RelayVertex p=storage[i];
         CHECK(isfinite(p.pos[0]) && isfinite(p.pos[1]) && isfinite(p.pos[2]));

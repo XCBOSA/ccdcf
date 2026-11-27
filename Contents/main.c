@@ -10,6 +10,7 @@
 typedef void (*ActionFn)(AutoTree,AutoTree);
 typedef enum { LOADING, SETUP, STARTING, PLAY, PAUSE, RESULT, VIDEO_ERROR } Screen;
 enum { START_W=414,START_H=620,MARGIN=13,STICK=94,FIRE=70 };
+enum { FIRE_RIGHT=1,FIRE_LEFT=2 };
 static const char *const difficulty_names[]={"练习","标准","挑战"};
 static Arena arena;
 static Pilot stick;
@@ -21,10 +22,11 @@ static unsigned frame_ms[64],work_ms[64],frames,submitted,missed;
 static int last_total;
 static int opened,requested_start,layout_seen;
 static Uint64 begin_loading;
-static char prior_score[80],prior_status[100];
+static int prior_cyan=-1,prior_coral=-1,prior_seconds=-1;
+static char prior_status[100];
 static int prior_fire=-1,prior_marker=-1;
 static float accumulator,start_yaw,start_pitch;
-static int looking,firing,first_press,reported_aim,key[SDL_SCANCODE_COUNT];
+static int looking,firing,first_press,reported_aim,reported_controls,key[SDL_SCANCODE_COUNT];
 
 static AutoTree rect(double x,double y,double w,double h,const char *color) {
     return @{type:"drawRect",x:x,y:y,width:w,height:h,fill:color};
@@ -44,6 +46,11 @@ static AutoTree anchored(const char *id,const char *align,AutoTree node) {
 }
 static AutoTree words(const char *s,double size,const char *color) {
     return @{type:"label",text:s,fontSize:size,color:color};
+}
+static AutoTree chip(const char *id,const char *title,int w,int h,double size,const char *bg,const char *fg) {
+    AutoTree label=words(title,size,fg);
+    label.id=id;label.width=w;label.height=h;label.colorbg=bg;label.cornerRadius=6;
+    return label;
 }
 static AutoTree action(const char *id,const char *title,int w,const char *bg,const char *text_color,ActionFn fn) {
     /* CCDUI's ordinary button applies its large frame outside the tap target.
@@ -97,42 +104,54 @@ static void look_pad(AutoTree root,AutoTree sender) {
         printf("RELAY touch aim yaw=%.3f\n",stick.yaw);fflush(stdout);
     }
 }
-static void fire_tap(AutoTree root,AutoTree sender) {
-    (void)root;(void)sender;
+static void fire_tap_from(int source) {
     if (screen==PLAY && arena.units[0].hp>0) {
-        first_press=1;pressed_until=SDL_GetTicks()+280;
+        first_press|=source;pressed_until=SDL_GetTicks()+280;
     }
 }
-static void fire_hold(AutoTree root,AutoTree sender) {
-    if (screen!=PLAY || arena.units[0].hp<=0) return;
+static void fire_hold_from(int source,AutoTree sender) {
+    if (screen!=PLAY || arena.units[0].hp<=0) { firing&=~source;return; }
     if ((double)sender.releaseTracking!=0.) {
-        firing=phase_is(sender,"began");
-        if (!firing) return;
-    } else firing=0;
-    fire_tap(root,sender);
+        if (!phase_is(sender,"began")) { firing&=~source;return; }
+        firing|=source;
+    } else firing&=~source;
+    fire_tap_from(source);
 }
+static void fire_tap_right(AutoTree root,AutoTree sender) { (void)root;(void)sender;fire_tap_from(FIRE_RIGHT); }
+static void fire_tap_left(AutoTree root,AutoTree sender) { (void)root;(void)sender;fire_tap_from(FIRE_LEFT); }
+static void fire_hold_right(AutoTree root,AutoTree sender) { (void)root;fire_hold_from(FIRE_RIGHT,sender); }
+static void fire_hold_left(AutoTree root,AutoTree sender) { (void)root;fire_hold_from(FIRE_LEFT,sender); }
 static AutoTree move_control(void) {
     AutoTree shapes=tree_newarr();
-    AutoTree base=ellipse(2,2,90,90,"#172D45");base.opacity=.81;base.stroke="#B5CEDC";base.lineWidth=1.5;
-    AutoTree thumb=ellipse(33,33,28,28,"#B5EEEB");thumb.id="relayKnob";
-    tree_array_append(shapes,base);tree_array_append(shapes,thumb);
+    AutoTree base=ellipse(2,2,90,90,"#14212A");base.opacity=.78;base.stroke="#B8D2D6";base.lineWidth=1.2;
+    AutoTree inset=ellipse(13,13,68,68,"#00000000");inset.stroke="#667A80";inset.lineWidth=.7;inset.opacity=.7;
+    AutoTree thumb=ellipse(33,33,28,28,"#B4D9D5");thumb.id="relayKnob";thumb.stroke="#DCECE7";thumb.lineWidth=1;
+    tree_array_append(shapes,base);tree_array_append(shapes,inset);tree_array_append(shapes,thumb);
     AutoTree node=canvas("relayMove",shapes,STICK,STICK);
     node.accessibilityLabel="移动摇杆";
     AutoTree g=tree_newarr();tree_array_append(g,drag(1,&move_pad));node.gestures=g;
     return node;
 }
-static AutoTree fire_control(void) {
+static AutoTree fire_control(int left) {
     AutoTree s=tree_newarr(),g=tree_newarr();
     AutoTree disk=ellipse(2,2,66,66,"#583D35");
-    disk.opacity=.93;disk.stroke="#FFD0A1";disk.lineWidth=2.0;disk.id="relayFireDisk";
+    disk.opacity=.88;disk.stroke="#F0B886";disk.lineWidth=1.4;disk.id=left ? "relayFireLeftDisk" : "relayFireDisk";
     tree_array_append(s,disk);
+    AutoTree rim=ellipse(8,8,54,54,"#00000000");rim.stroke="#B68E69";rim.lineWidth=.6;
+    tree_array_append(s,rim);
     tree_array_append(s,@{type:"drawPath",fill:"#FFE9D1",sub:json_tree(
         "[{\"type\":\"move\",\"x\":34,\"y\":17},{\"type\":\"lineTo\",\"x\":23,\"y\":37},{\"type\":\"lineTo\",\"x\":34,\"y\":37},{\"type\":\"lineTo\",\"x\":30,\"y\":53},{\"type\":\"lineTo\",\"x\":47,\"y\":31},{\"type\":\"lineTo\",\"x\":36,\"y\":31},{\"type\":\"close\"}]")});
-    tree_array_append(g,@{type:"tapGesture",count:1,action:&fire_tap});
-    tree_array_append(g,@{type:"longPressGesture",duration:.19,recognitionDelay:.04,
-        reportsRelease:1,maximumDistance:22,action:&fire_hold});
-    AutoTree node=canvas("relayFire",s,FIRE,FIRE);
-    node.accessibilityLabel="开火";node.gestures=g;
+    if (left) {
+        tree_array_append(g,@{type:"tapGesture",count:1,action:&fire_tap_left});
+        tree_array_append(g,@{type:"longPressGesture",duration:.19,recognitionDelay:.04,
+            reportsRelease:1,maximumDistance:22,action:&fire_hold_left});
+    } else {
+        tree_array_append(g,@{type:"tapGesture",count:1,action:&fire_tap_right});
+        tree_array_append(g,@{type:"longPressGesture",duration:.19,recognitionDelay:.04,
+            reportsRelease:1,maximumDistance:22,action:&fire_hold_right});
+    }
+    AutoTree node=canvas(left ? "relayFireLeft" : "relayFire",s,FIRE,FIRE);
+    node.accessibilityLabel=left ? "左侧开火" : "开火";node.gestures=g;
     return node;
 }
 static void show_page(AutoTree root);
@@ -146,7 +165,7 @@ static void enter_play(AutoTree root,AutoTree sender) {
 }
 static void prepare_match(void) {
     arena_begin(&arena,next_count,next_mode,(uint32_t)SDL_GetTicksNS());
-    reported_aim=0;last_total=0;
+    reported_aim=reported_controls=0;last_total=0;
     accumulator=0;last=0;hud_time=0;last_present=0;
     frames=submitted=missed=0;
     memset(frame_ms,0,sizeof frame_ms);memset(work_ms,0,sizeof work_ms);
@@ -193,18 +212,23 @@ static void hard(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP
 
 static AutoTree match_hud(void) {
     AutoTree header=tree_newarr(),footer=tree_newarr(),contents=tree_newarr(),text_plate=tree_newarr();
-    AutoTree score=words("",18,"#EAF9FF");score.id="relayScore";score.colorbg="#152B41";
-    AutoTree meta=words("",12,"#BDE8F1");meta.id="relayStatus";meta.colorbg="#152B41";
-    tree_array_append(text_plate,score);tree_array_append(text_plate,meta);
-    AutoTree scores=vstack(text_plate);scores.spacing=2;
+    AutoTree points=tree_newarr();
+    tree_array_append(points,chip("relayCyan","青 00",62,26,14,"#173733","#BEE2D4"));
+    tree_array_append(points,chip("relayClock","4:00",51,26,14,"#192229","#E6ECE8"));
+    tree_array_append(points,chip("relayCoral","00 珊",62,26,14,"#3E3029","#EDCFB0"));
+    AutoTree tally=hstack(points);tally.spacing=4;
+    AutoTree meta=chip("relayStatus","",206,22,12,"#1A252B","#DCE8E6");
+    tree_array_append(text_plate,tally);tree_array_append(text_plate,meta);
+    AutoTree scores=vstack(text_plate);scores.spacing=4;
     tree_array_append(header,scores);tree_array_append(header,spacer());
-    tree_array_append(header,action("relayPause","暂停",58,"#15283D","#CDE4EB",&pause_play));
+    tree_array_append(header,action("relayPause","暂停",58,"#19262D","#D6E4DE",&pause_play));
     AutoTree head=hstack(header);head.height=54;head.id="relayHead";
-    tree_array_append(footer,move_control());tree_array_append(footer,spacer());tree_array_append(footer,fire_control());
+    tree_array_append(footer,move_control());tree_array_append(footer,spacer());tree_array_append(footer,fire_control(0));
     AutoTree foot=hstack(footer);
     foot.height=STICK;foot.id="relayFoot";
     tree_array_append(contents,anchored("relayTopAnchor","top",head));
     tree_array_append(contents,anchored("relayBottomAnchor","bottom",foot));
+    tree_array_append(contents,anchored("relayLeftAnchor","left",fire_control(1)));
     return contents;
 }
 static char mark_ids[][16]={"relayMarkLeft","relayMarkRight","relayMarkUp","relayMarkDown"};
@@ -230,6 +254,7 @@ static void fit(AutoTree root) {
     if (screen==PLAY) {
         AutoTree top=ccd_ui_id(root,"relayTopAnchor");top.width=hud_w;top.height=hud_h;
         AutoTree bot=ccd_ui_id(root,"relayBottomAnchor");bot.width=hud_w;bot.height=hud_h;
+        AutoTree left=ccd_ui_id(root,"relayLeftAnchor");left.width=hud_w;left.height=hud_h;
         ccd_ui_id(root,"relayHead").width=hud_w;ccd_ui_id(root,"relayFoot").width=hud_w;
     }
     AutoTree overlay=ccd_ui_id(root,"relayOverlay");overlay.width=width;overlay.height=height;
@@ -250,21 +275,21 @@ static void show_page(AutoTree root) {
     ccd_ui_id(root,"relayConfirm").opacity=0;
     if (screen==PLAY) {
         hud.sub=match_hud();overlay.sub=page;fit(root);
-        prior_score[0]=0;prior_status[0]=0;prior_fire=-1;prior_marker=-1;
+        prior_cyan=prior_coral=prior_seconds=-1;prior_status[0]=0;prior_fire=-1;prior_marker=-1;
         return;
     }
     hud.sub=tree_newarr();
     AutoTree shadeBits=tree_newarr();
-    AutoTree shadePaint=rect(0,0,width,height,"#071521");shadePaint.id="relayShadeRect";
-    shadePaint.opacity=screen==LOADING || screen==VIDEO_ERROR ? 1 : .57;
+    AutoTree shadePaint=rect(0,0,width,height,"#101C20");shadePaint.id="relayShadeRect";
+    shadePaint.opacity=screen==LOADING || screen==VIDEO_ERROR ? 1 : .36;
     tree_array_append(shadeBits,shadePaint);
     AutoTree shade=canvas("relayShade",shadeBits,width,height);
     tree_array_append(page,shade);
     AutoTree body=tree_newarr();
-    tree_array_append(body,words("T I D E   /   0 7",15,"#A3F4E1"));
-    tree_array_append(body,words("潮汐中继",34,"#F6FBFF"));
+    tree_array_append(body,chip("relayVenue","TIDE RELAY   /   STORMDECK",232,25,12,"#26342F","#C9DEC9"));
+    tree_array_append(body,words("潮汐中继",37,"#F5F4EB"));
     if (screen==SETUP || screen==STARTING) {
-        tree_array_append(body,words("双队脉冲竞技场   ·   离线人机",14,"#C5D8E6"));
+        tree_array_append(body,words("海上平台   /   离线双队战",14,"#D0DCD4"));
         AutoTree readout=words("",17,"#EDF8FC");readout.id="relaySizeReadout";
         AutoTree sizes=tree_newarr();
         tree_array_append(sizes,action("relayMinus","−",42,"#294256","#E5F3F7",&minus_count));
@@ -278,10 +303,10 @@ static void show_page(AutoTree root) {
         tree_array_append(modes,action("relayHard","挑战",66,"#294256","#DBEDF5",&hard));
         AutoTree options=hstack(modes);options.spacing=10;
         tree_array_append(body,options);
-        if (screen==STARTING) tree_array_append(body,words("正在进入对战…",17,"#A3F4E1"));
-        else tree_array_append(body,action("relayStart","开始对战",220,"#91F0DB","#132C41",&enter_play));
-        tree_array_append(body,words("左摇杆移动 · 右侧滑动瞄准 · 右下开火",12,"#B5D4E2"));
-        tree_array_append(body,words("率先 35 分，或四分钟结束时领先",12,"#B5D4E2"));
+        if (screen==STARTING) tree_array_append(body,chip("relayDeploying","正在进入对战…",218,44,15,"#28483D","#BEE3D0"));
+        else tree_array_append(body,action("relayStart","开始对战",220,"#B8D8BD","#172920",&enter_play));
+        tree_array_append(body,words("左摇杆移动   /   右侧拖动瞄准",12,"#C8D3CD"));
+        tree_array_append(body,words("左侧或右下开火   /   35 分或四分钟决胜",12,"#C8D3CD"));
     } else if (screen==PAUSE) {
         tree_array_append(body,words("对战暂停",21,"#ECFAFF"));
         tree_array_append(body,action("relayResume","继续对战",218,"#91F0DB","#132C41",&resume_play));
@@ -304,8 +329,10 @@ static void show_page(AutoTree root) {
     } else {
         tree_array_append(body,words("正在接入中继站…",16,"#BEE6EC"));
     }
-    AutoTree card=vstack(body);card.spacing=screen==SETUP ? 10 : 13;
-    card.id="relayMenuCard";card.width=332;
+    AutoTree card=vstack(body);card.spacing=screen==SETUP || screen==STARTING ? 9 : 13;
+    card.id="relayMenuCard";card.width=332;card.colorbg="#161F22";card.cornerRadius=17;
+    if (screen==SETUP || screen==STARTING) card.height=322;
+    else if (screen==PAUSE || screen==RESULT) card.height=250;
     tree_array_append(page,card);
     overlay.sub=page;fit(root);
     if (screen==SETUP || screen==STARTING) setup_values(root);
@@ -319,22 +346,33 @@ static void layout(AutoTree root,AutoTree sender) {
     resize_time=SDL_GetTicks();fit(root);
 }
 static void refresh_hud(AutoTree root) {
-    char score[80],detail[100];
+    char digits[32],detail[100];
     int seconds=(int)ceilf(arena.left);
-    snprintf(score,sizeof score," 青 %02d   /   %02d 珊   ·   %d:%02d ",arena.teams[0],arena.teams[1],seconds/60,seconds%60);
+    if (arena.teams[0]!=prior_cyan) {
+        prior_cyan=arena.teams[0];snprintf(digits,sizeof digits,"青 %02d",prior_cyan);
+        ccd_ui_id(root,"relayCyan").text=digits;
+    }
+    if (arena.teams[1]!=prior_coral) {
+        prior_coral=arena.teams[1];snprintf(digits,sizeof digits,"%02d 珊",prior_coral);
+        ccd_ui_id(root,"relayCoral").text=digits;
+    }
+    if (seconds!=prior_seconds) {
+        prior_seconds=seconds;snprintf(digits,sizeof digits,"%d:%02d",seconds/60,seconds%60);
+        ccd_ui_id(root,"relayClock").text=digits;
+    }
     Unit *u=&arena.units[0];
     if (u->hp<=0) snprintf(detail,sizeof detail," %.1f 秒后重新接入   ·   %dv%d ",u->spawn,arena.per_team,arena.per_team);
     else {
-        const char *note=arena.confirmed>0 ? "   击破 +1" :
-            arena.feedback>0 && arena.last_hit ? "   命中" : u->shield>0 ? "   保护" : "";
-        snprintf(detail,sizeof detail," 完整度 %d   ·   脉冲 %d%%   ·   %dv%d%s ",
+        const char *note=arena.confirmed>0 ? " / 击破 +1" :
+            arena.feedback>0 && arena.last_hit ? " / 命中" : u->shield>0 ? " / 保护" : "";
+        snprintf(detail,sizeof detail,"护甲 %d · 能量 %d%% · %dv%d%s",
             (int)ceilf(u->hp),(int)u->energy,arena.per_team,arena.per_team,note);
     }
-    if (strcmp(score,prior_score)) { ccd_ui_id(root,"relayScore").text=score;strcpy(prior_score,score); }
     if (strcmp(detail,prior_status)) { ccd_ui_id(root,"relayStatus").text=detail;strcpy(prior_status,detail); }
-    int active=arena.feedback>0;
+    int active=(firing|first_press);
     if (active!=prior_fire) {
-        ccd_ui_id(root,"relayFireDisk").fill=active ? "#A5654B" : "#583D35";
+        ccd_ui_id(root,"relayFireDisk").fill=active&FIRE_RIGHT ? "#A5654B" : "#583D35";
+        ccd_ui_id(root,"relayFireLeftDisk").fill=active&FIRE_LEFT ? "#A5654B" : "#583D35";
         prior_fire=active;
     }
     set_marker(root,arena.confirmed>0 ? 2 : arena.feedback>0 && arena.last_hit ? 1 : 0);
@@ -413,6 +451,10 @@ static void clock_tick(AutoTree root,AutoTree sender) {
             unsigned fired=arena.player_shots;
             arena_tick(&arena,input,1.f/60.f);
             if (arena.player_shots!=fired) {
+                const int source=(firing|first_press)&~reported_controls;
+                if (source&FIRE_LEFT) puts("RELAY input left fire confirmed");
+                if (source&FIRE_RIGHT) puts("RELAY input right fire confirmed");
+                if (source) { reported_controls|=source;fflush(stdout); }
                 first_press=0;
                 if (arena.player_shots==1) { puts("RELAY first player pulse");fflush(stdout); }
             }
