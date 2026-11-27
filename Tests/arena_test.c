@@ -1,6 +1,7 @@
 #include "../Contents/arena.h"
 #include "../Contents/art.h"
 #include "../Contents/mesh.h"
+#include "../Contents/motion.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,17 +31,38 @@ static void art_asset(const char *path,unsigned width,unsigned height) {
     CHECK(!relay_read_rgb("Contents/Assets/missing.rgb",pixels,width,height));
     free(pixels);
 }
+static void test_gait(void) {
+    RelayLegs still=relay_legs(2.f,0.f);
+    CHECK(still.hip==0.f && still.thigh_l==0.f && still.shin_r==0.f);
+    for (int i=1;i<=100;++i) {
+        const float pace=i*.01f;
+        for (int j=0;j<120;++j) {
+            RelayLegs motion=relay_legs(j*(2.f*PI_F/120.f),pace);
+            CHECK(isfinite(motion.thigh_l) && isfinite(motion.thigh_r));
+            CHECK(isfinite(motion.shin_l) && isfinite(motion.shin_r));
+        }
+    }
+    float pace=.85f,meters=relay_step_length(pace);
+    const float gait0=2.f*PI_F*.19f,gait1=2.f*PI_F*.39f;
+    RelayLegs a=relay_legs(gait0,pace),b=relay_legs(gait1,pace);
+    float ankle_a=.015f-.32379f*sinf(.1052f+a.thigh_l)-.39881f*sinf(-.0952f+a.thigh_l+a.shin_l);
+    float ankle_b=.015f-.32379f*sinf(.1052f+b.thigh_l)-.39881f*sinf(-.0952f+b.thigh_l+b.shin_l);
+    CHECK(fabsf(ankle_b-ankle_a-.20f*meters)<.009f);
+}
 int main(void) {
+    test_gait();
     art_asset("Contents/" RELAY_SKY_ASSET,RELAY_SKY_W,RELAY_SKY_H);
     art_asset("Contents/" RELAY_ATLAS_ASSET,RELAY_ATLAS_W,RELAY_ATLAS_H);
     RelayVertex *storage=malloc(MESH_CAPACITY*sizeof *storage);
     CHECK(storage);
     RelayMeshes vertices=relay_make_meshes(storage,MESH_CAPACITY);
-    unsigned end=vertices.effect.first+vertices.effect.count;
+    unsigned end=vertices.damage.first+vertices.damage.count;
     CHECK(vertices.environment.count>10000 && vertices.robot.count>1200 && vertices.tool.count>300);
     CHECK(vertices.environment.count==vertices.robot.first && vertices.effect.count==12 && end<=MESH_CAPACITY);
     CHECK(vertices.shadow_casters.first==9 &&
           vertices.shadow_casters.first+vertices.shadow_casters.count==vertices.environment.count);
+    CHECK(vertices.health.first==vertices.effect.first+vertices.effect.count && vertices.health.count==6);
+    CHECK(vertices.damage.first==vertices.health.first+vertices.health.count && vertices.damage.count==6);
     for (unsigned i=0;i<end;++i) {
         RelayVertex p=storage[i];
         CHECK(isfinite(p.pos[0]) && isfinite(p.pos[1]) && isfinite(p.pos[2]));
@@ -98,6 +120,8 @@ int main(void) {
     advance(&a,(Pilot){.fire=1},1);
     CHECK(a.finished && a.winner==0 && a.teams[0]==35 && a.player_points==1 && !arena_count_alive(&a,1));
     CHECK(a.confirmed>1.f && a.pulses[0].elimination && a.pulses[0].hit);
+    advance(&a,(Pilot){.fire=1},45);
+    CHECK(a.finish_age>.7f && a.teams[0]==35 && a.player_shots==1 && a.confirmed>.8f);
     practice_corner(&a);
     a.units[TEAM_MAX].hp=20.f;
     advance(&a,(Pilot){.fire=1},1);

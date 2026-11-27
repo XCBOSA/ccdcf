@@ -1,6 +1,7 @@
 #include "render.h"
 #include "mesh.h"
 #include "art.h"
+#include "motion.h"
 #include <SDL3/SDL.h>
 #include <ccd_sdl.h>
 #include <math.h>
@@ -10,7 +11,7 @@
 #include <string.h>
 
 typedef struct { float m[16],eye[4],right[4],up[4],forward[4]; } Camera;
-typedef struct { float pose[4],motion[4],from[4],to[4]; } Object;
+typedef struct { float pose[4],motion[4],from[4],to[4],legs[4],stance[4]; } Object;
 typedef struct { float m[16],direction[4],texel[4]; } Sun;
 enum { SHADOW_RESOLUTION=1280 };
 static SDL_Window *surface;
@@ -160,7 +161,7 @@ static int upload_geometry(void) {
     RelayVertex *vertices=(RelayVertex *)malloc(MESH_CAPACITY*sizeof *vertices);
     if (!vertices) return SDL_SetError("场景几何内存不足");
     geometry=relay_make_meshes(vertices,MESH_CAPACITY);
-    Uint32 size=(geometry.effect.first+geometry.effect.count)*(Uint32)sizeof(RelayVertex);
+    Uint32 size=(geometry.damage.first+geometry.damage.count)*(Uint32)sizeof(RelayVertex);
     if (!size) { free(vertices);return SDL_SetError("场景几何超过预算"); }
     SDL_GPUBufferCreateInfo a={SDL_GPU_BUFFERUSAGE_VERTEX,size,0};
     SDL_GPUTransferBufferCreateInfo b={SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,size,0};
@@ -298,7 +299,7 @@ static Camera view_camera(V3 eye,V3 f,V3 s,V3 u,float aspect,float time) {
 static Camera sun_camera(float tm,Sun *sun) {
     /* Use the same world direction for the shadow matrix and direct lighting.
        Light-space z is in Metal's [0,1] clip range, not OpenGL's [-1,1]. */
-    const V3 l=unit(v3(-.58f,.365f,-.73f));
+    const V3 l=unit(v3(-.59f,.57f,-.57f));
     const V3 f=v3(-l.x,-l.y,-l.z);
     const V3 s=unit(cross(f,v3(0,1,0))),u=cross(s,f);
     Camera out={0};
@@ -325,22 +326,25 @@ static int in_view(const Unit *u,V3 eye,V3 f,V3 right,V3 up,const Camera *camera
     return z>=-radius && fabsf(dot(at,right))<=z*x+radius*(1.f+x) &&
         fabsf(dot(at,up))<=z*y+radius*(1.f+y);
 }
-static void draw_units(const Arena *a,SDL_GPUCommandBuffer *cmd,SDL_GPURenderPass *pass,
+static void draw_units(const Arena *a,const Unit *units,SDL_GPUCommandBuffer *cmd,SDL_GPURenderPass *pass,
     V3 eye,V3 f,V3 right,V3 up,const Camera *camera,int shadow_only) {
     for (int i=1;i<UNIT_MAX;++i) {
         if (i%TEAM_MAX>=a->per_team) continue;
-        const Unit *u=&a->units[i];
+        const Unit *u=&units[i];
         float death=u->hp>0.f?0.f:1.f+RESPAWN_SECONDS-u->spawn;
         if (death>1.f+ELIMINATION_SECONDS || (!shadow_only && !in_view(u,eye,f,right,up,camera))) continue;
         /* A figure outside the camera may still cast onto the deck, so only
            the shaded pass culls to the camera frustum. */
+        RelayLegs l=relay_legs(u->gait,u->pace);
+        float lower_turn=relay_clamp(-1.58f,relay_angle_delta(u->yaw,u->walk_yaw),1.58f)*fminf(1.f,u->pace*4.f);
         const Object obj={{u->x,u->z,cosf(u->yaw),sinf(u->yaw)},
             {u->gait,u->pace,u->team ? -1.f:1.f,death},
-            {u->flash,u->recoil,u->hp/100.f,0},{0}};
+            {u->flash,u->recoil,0,0},{0},
+            {l.thigh_l,l.shin_l,l.thigh_r,l.shin_r},{l.hip,lower_turn,(i%5)*.21f,0}};
         draw(cmd,pass,geometry.robot,&obj);
     }
 }
-static int draw_shadows(const Arena *a,SDL_GPUCommandBuffer *cmd,const Camera *light,int match) {
+static int draw_shadows(const Arena *a,const Unit *units,SDL_GPUCommandBuffer *cmd,const Camera *light,int match) {
     SDL_GPUDepthStencilTargetInfo z={0};
     z.texture=shadow;z.clear_depth=1.f;z.load_op=SDL_GPU_LOADOP_CLEAR;z.store_op=SDL_GPU_STOREOP_STORE;
     z.stencil_load_op=SDL_GPU_LOADOP_DONT_CARE;
@@ -352,7 +356,7 @@ static int draw_shadows(const Arena *a,SDL_GPUCommandBuffer *cmd,const Camera *l
     SDL_BindGPUVertexBuffers(pass,0,&b,1);
     const Object empty={0};
     draw(cmd,pass,geometry.shadow_casters,&empty);
-    if (match) draw_units(a,cmd,pass,v3(0,0,0),v3(0,0,0),v3(0,0,0),v3(0,0,0),light,1);
+    if (match) draw_units(a,units,cmd,pass,v3(0,0,0),v3(0,0,0),v3(0,0,0),v3(0,0,0),light,1);
     SDL_EndGPURenderPass(pass);
     return 1;
 }
@@ -383,9 +387,39 @@ static void effects(const Arena *a,SDL_GPUCommandBuffer *cmd,SDL_GPURenderPass *
         }
     }
 }
-int relay_video_frame(const Arena *a,float yaw,float pitch,int match) {
+static void draw_health(const Arena *a,const Unit *units,SDL_GPUCommandBuffer *cmd,SDL_GPURenderPass *pass,
+                        V3 eye,V3 f,V3 right,V3 up,const Camera *camera,unsigned height) {
+    for (int i=1;i<UNIT_MAX;++i) {
+        const Unit *u=&units[i];
+        if (i%TEAM_MAX>=a->per_team || u->hp<=0 || !in_view(u,eye,f,right,up,camera)) continue;
+        V3 at=v3(u->x,1.88f,u->z),delta=add(at,eye,-1.f);
+        float range=dot(delta,f);
+        if (range<.5f || range>29.f || dot(delta,delta)>34.f*34.f) continue;
+        // Keep critical team information legible without drawing through walls.
+        float span=relay_clamp(.22f,(range*camera->up[3]*2.f*44.f)/(float)height,1.09f);
+        Object label={0};
+        xyzw(label.from,at,span);
+        label.to[0]=u->hp*.01f;label.to[1]=u->display_hp*.01f;
+        label.motion[2]=u->team?-1.f:1.f;
+        draw(cmd,pass,geometry.health,&label);
+    }
+}
+static Unit sample_unit(Unit old,Unit current,float a) {
+    if (current.serial!=old.serial) return current;
+    Unit u=current;
+    u.x=old.x+(current.x-old.x)*a;u.z=old.z+(current.z-old.z)*a;
+    u.yaw=old.yaw+relay_angle_delta(old.yaw,current.yaw)*a;
+    u.walk_yaw=old.walk_yaw+relay_angle_delta(old.walk_yaw,current.walk_yaw)*a;
+    u.gait=old.gait+relay_angle_delta(old.gait,current.gait)*a;
+    u.pace=old.pace+(current.pace-old.pace)*a;
+    if (old.hp<=0 && current.hp<=0) u.spawn=old.spawn+(current.spawn-old.spawn)*a;
+    return u;
+}
+int relay_video_frame(const Arena *a,const Unit previous[UNIT_MAX],float alpha,float yaw,float pitch,int match) {
     if (!surface) return RELAY_FRAME_ERROR;
-    V3 eye=v3(a->units[0].x,EYE_Y,a->units[0].z);
+    Unit units[UNIT_MAX];
+    for (int i=0;i<UNIT_MAX;++i) units[i]=match?sample_unit(previous[i],a->units[i],alpha):a->units[i];
+    V3 eye=v3(units[0].x,EYE_Y,units[0].z);
     const float tm=(float)(SDL_GetTicks()%480000u)*.001f;
     if (!match) {
         /* Original venue, live 3D, not a flat loading backdrop. */
@@ -409,7 +443,7 @@ int relay_video_frame(const Arena *a,float yaw,float pitch,int match) {
     if (!want_depth(w,h)) { SDL_SubmitGPUCommandBuffer(cmd);return RELAY_FRAME_ERROR; }
     Camera camera=view_camera(eye,f,right,up,(float)w/(float)h,tm);
     Sun sun={0};Camera light=sun_camera(tm,&sun);
-    if (!draw_shadows(a,cmd,&light,match)) { SDL_SubmitGPUCommandBuffer(cmd);return RELAY_FRAME_ERROR; }
+    if (!draw_shadows(a,units,cmd,&light,match)) { SDL_SubmitGPUCommandBuffer(cmd);return RELAY_FRAME_ERROR; }
     SDL_GPUColorTargetInfo color={0};
     color.texture=swap;color.load_op=SDL_GPU_LOADOP_CLEAR;color.store_op=SDL_GPU_STOREOP_STORE;
     color.clear_color=(SDL_FColor){.24f,.33f,.39f,1.f};
@@ -430,15 +464,25 @@ int relay_video_frame(const Arena *a,float yaw,float pitch,int match) {
     const Object empty={0};
     draw(cmd,pass,geometry.environment,&empty);
     if (match) {
-        draw_units(a,cmd,pass,eye,f,right,up,&camera,0);
-        if (a->units[0].hp>0 && !a->finished) {
+        draw_units(a,units,cmd,pass,eye,f,right,up,&camera,0);
+        if (a->units[0].hp>0) {
             Object tool={0};
-            tool.from[0]=a->units[0].gait;
+            tool.from[0]=units[0].gait;
             tool.from[1]=a->units[0].recoil;
-            tool.from[2]=a->units[0].pace;
+            tool.from[2]=units[0].pace;
             draw(cmd,pass,geometry.tool,&tool);
         }
         effects(a,cmd,pass);
+        draw_health(a,units,cmd,pass,eye,f,right,up,&camera,h);
+        if (a->damage>0.f || a->units[0].hp<=25.f) {
+            Object hurt={0};
+            hurt.from[0]=a->damage/.34f;
+            if (a->units[0].hp<=25.f) {
+                float severity=relay_clamp(0.f,(25.f-a->units[0].hp)/25.f,1.f);
+                hurt.from[1]=(.46f+.54f*severity)*(.86f+.14f*sinf(tm*4.6f));
+            }
+            draw(cmd,pass,geometry.damage,&hurt);
+        }
     }
     SDL_EndGPURenderPass(pass);
     return SDL_SubmitGPUCommandBuffer(cmd) ? RELAY_FRAME_READY : RELAY_FRAME_ERROR;

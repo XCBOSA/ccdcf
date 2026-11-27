@@ -18,6 +18,8 @@ struct ObjectData {
     float4 motion;
     float4 originData;
     float4 targetData;
+    float4 legs;
+    float4 stance;
 };
 struct SunData {
     float4x4 lightMatrix;
@@ -65,9 +67,18 @@ float field(float2 pt) {
     return mix(a,b,u.y);
 }
 float2 skyCoord(float3 rayDir) {
-    float x = atan2(rayDir.x,-rayDir.z) * 0.15915494 + 0.237;
-    float y = 0.818 - atan2(rayDir.y,length(rayDir.xz)) * 1.12;
-    return float2(x,clamp(y,0.003,0.997));
+    float x = fract(atan2(rayDir.x,-rayDir.z) * 0.15915494 + 0.237);
+    float y = 0.927 - atan2(rayDir.y,length(rayDir.xz)) * 0.578;
+    return float2(x,clamp(y,0.003,0.920));
+}
+float3 daySky(float3 rgb,float3 d) {
+    // All longitude lines meet at zenith. Do not stretch one scanline into a cap.
+    return mix(rgb,float3(0.251,0.448,0.686),smoothstep(0.87,0.998,d.y));
+}
+float seamWeight(float longitude) {
+    // Blend the two measured edges rather than expecting a sampler's wrap
+    // mode to stitch different cloud shapes. Both sides converge at the join.
+    return 0.5*(1.0-smoothstep(0.0,0.123,min(longitude,1.0-longitude)));
 }
 float2 materialCoord(float3 p,float3 n,float tag,float role) {
     float3 an = abs(n);
@@ -118,6 +129,17 @@ vertex MeshOutput relayVertex(MeshInput v [[stage_in]],
     float amount = 0.0;
     float flash = obj.originData.x;
     float dim = 1.0;
+    if (mat == 12.0) {
+        float3 world = obj.originData.xyz + (p.x-0.5)*obj.originData.w*cam.rightScale.xyz +
+            (p.y-0.5)*obj.originData.w*0.17*cam.upScale.xyz;
+        float4 clip = cam.matrix * float4(world,1.0);
+        return {clip,world,n,world-cam.eyeTime.xyz,c,p.xy,
+            float4(mat,obj.targetData.x,obj.targetData.y,obj.motion.z),p,n,part};
+    }
+    if (mat == 14.0) {
+        return {float4(p.xy,0.0,1.0),p,n,p,c,p.xy,
+            float4(mat,obj.originData.x,obj.originData.y,0.0),p,n,part};
+    }
     if (cam.forwardDir.w > 0.5 && mat == 8.0) {
         return {float4(2.0,2.0,2.0,1.0),p,n,p,c,uv,float4(mat,0.0,0.0,1.0),p,n,part};
     }
@@ -149,8 +171,7 @@ vertex MeshOutput relayVertex(MeshInput v [[stage_in]],
         float death = max(obj.motion.w - 1.0,0.0);
         float fall = smoothstep(0.12,0.72,death);
         float signSide = mix(-1.0,1.0,step(0.5,fmod(part,2.0)));
-        float stepPhase = sin(gait)*pace*(1.0-fall)*signSide;
-        float collapse = smoothstep(0.0,0.25,death);
+        float collapse = smoothstep(0.0,0.33,death);
         if (mat == 8.0) {
             uv = p.xz * 1.42;
             p = p + float3(0.0,0.0,fall * 0.32);
@@ -158,28 +179,32 @@ vertex MeshOutput relayVertex(MeshInput v [[stage_in]],
         } else {
             if (part == 2.0 || part == 3.0) {
                 float3 pivot = float3(signSide * 0.254,1.26,0.012);
-                float armSwing = sin(gait) * pace * 0.12 + 0.66*obj.originData.y - 0.47*fall;
+                float armSwing = sin(gait) * pace * 0.044 + 0.20*obj.originData.y - 0.34*fall;
                 p = pivot + pitchOf(p-pivot,armSwing);
                 n = pitchOf(n,armSwing);
             }
             if (part == 9.0 || part == 10.0) {
                 float3 knee = float3(signSide * 0.123,0.491,-0.019);
-                float bend = -max(0.0,-stepPhase)*0.84 - fall*(0.19+0.13*signSide);
+                float bend = mix(obj.legs.y,obj.legs.w,step(0.0,signSide))*(1.0-fall) - fall*(0.24+0.16*signSide);
                 p = knee + pitchOf(p-knee,bend);
                 n = pitchOf(n,bend);
             }
             if (part == 4.0 || part == 5.0 || part == 9.0 || part == 10.0) {
                 float3 pivot = float3(signSide * 0.123,0.813,0.015);
-                float legSwing = stepPhase * 0.53 + fall * (0.13+0.32*signSide);
-                p = pivot + pitchOf(p-pivot,legSwing) + float3(0.0,max(0.0,stepPhase)*0.08,0.0);
+                float legSwing = mix(obj.legs.x,obj.legs.z,step(0.0,signSide))*(1.0-fall) + fall*(0.14+0.21*signSide);
+                p = pivot + pitchOf(p-pivot,legSwing);
                 n = pitchOf(n,legSwing);
+                float lowerTurn = obj.stance.y * (1.0-fall);
+                p = swivel(p,cos(lowerTurn),sin(lowerTurn));
+                n = swivel(n,cos(lowerTurn),sin(lowerTurn));
             }
-            float ang = -fall * 1.49 + sin(death * 23.0) * collapse * (1.0 - fall) * 0.11;
+            float ang = -fall * 1.46 - collapse * (1.0-fall) * 0.107;
             p = pitchOf(p,ang);
             n = pitchOf(n,ang);
-            p = p + float3(0.0,abs(sin(gait))*0.027*pace - collapse * (1.0-fall) * 0.15,fall * 0.58);
-            float3 teamTint = mix(float3(0.96,0.54,0.28), float3(0.24,0.77,0.76), step(0.0,obj.motion.z));
+            p = p + float3(0.0,obj.stance.x*(1.0-fall)+fall*.070,fall*0.44);
+            float3 teamTint = mix(float3(0.91,0.35,0.23), float3(0.17,0.79,0.76), step(0.0,obj.motion.z));
             if (mat == 11.0) { c = mix(c,teamTint,0.84); }
+            if (mat == 13.0) { c = c * mix(float3(1.0,1.0,1.0),float3(0.63,0.58,0.55),obj.stance.z); }
             if (mat == 5.0) {
                 c = mix(c,teamTint,0.68);
                 dim = 1.0 - smoothstep(0.14,0.55,death)*0.91;
@@ -202,9 +227,34 @@ fragment float4 relayFragment(MeshOutput v [[stage_in]],
     float mat = v.info.x;
     float tm = v.info.y;
     float3 d = normalize(v.ray + float3(0.0,0.000001,0.0));
+    if (mat == 12.0) {
+        float2 uv = v.localUV;
+        float x = saturate((uv.x-0.035)*1.07527);
+        float inside = step(0.036,uv.x)*step(uv.x,0.964)*step(0.20,uv.y)*step(uv.y,0.80);
+        float3 team = mix(float3(1.0,0.38,0.27),float3(0.26,0.95,0.81),step(0.0,v.info.w));
+        float3 fill = mix(float3(0.23,0.28,0.31),float3(0.98,0.83,0.65),step(x,v.info.z));
+        fill = mix(fill,team,step(x,v.info.y)*step(0.001,v.info.y));
+        return float4(mix(float3(0.037,0.067,0.082),fill,inside),0.94);
+    }
+    if (mat == 14.0) {
+        float2 edges = abs(v.localUV);
+        float ring = smoothstep(0.52,1.04,max(edges.x,edges.y*0.98));
+        return float4(0.82,0.05,0.085,ring*saturate(v.info.y*0.69+v.info.z*0.51));
+    }
     if (mat == 7.0) {
-        float3 skyPixel = panorama.sample(panoramaSampler,skyCoord(d)).rgb;
-        return float4(saturate(skyPixel * 1.075),1.0);
+        float2 skyUV = skyCoord(d);
+        float3 rawSky = panorama.sample(panoramaSampler,skyUV).rgb;
+        float seam = seamWeight(skyUV.x);
+        if (seam > 0.0) {
+            rawSky = mix(rawSky,panorama.sample(panoramaSampler,float2(1.0-skyUV.x,skyUV.y)).rgb,seam);
+        }
+        float3 color = daySky(rawSky,d);
+        if (d.y < 0.0) {
+            // The geometric sea ends before infinity; continue its far-field
+            // color beyond that edge instead of projecting the photo's ocean.
+            color = mix(float3(0.062,0.174,0.193),color*0.83,0.935);
+        }
+        return float4(color,1.0);
     }
     if (mat == 8.0) {
         float shadow = 1.0 - smoothstep(0.16,0.94,length(v.localUV));
@@ -229,7 +279,13 @@ fragment float4 relayFragment(MeshOutput v [[stage_in]],
         float fres = 0.035 + pow(saturate(1.0+dot(d,waterNormal)),5.0)*0.90;
         float glint = pow(saturate(dot(r,sun.lightDir.xyz)),74.0)*0.40;
         float3 blue = float3(0.062,0.174,0.193) + float3(0.01,0.017,0.02)*a;
-        float3 waves = mix(blue,panorama.sample(panoramaSampler,skyCoord(r)).rgb,fres) + glint;
+        float2 reflectUV = skyCoord(r);
+        float3 reflectSky = panorama.sample(panoramaSampler,reflectUV).rgb;
+        float seam = seamWeight(reflectUV.x);
+        if (seam > 0.0) {
+            reflectSky = mix(reflectSky,panorama.sample(panoramaSampler,float2(1.0-reflectUV.x,reflectUV.y)).rgb,seam);
+        }
+        float3 waves = mix(blue,daySky(reflectSky,r)*0.83,fres) + glint;
         return float4(saturate(waves),1.0);
     }
     float3 n = normalize(v.normal);
@@ -265,6 +321,9 @@ fragment float4 relayFragment(MeshOutput v [[stage_in]],
         rough = 0.58; metalness = 0.0;
         base = mix(v.tint*v.tint,base,0.23);
     }
+    if (mat == 13.0 || mat == 15.0) {
+        rough = 0.72;metalness = 0.0;base = v.tint*v.tint*0.87;
+    }
     float3 light = sun.lightDir.xyz;
     float4 proj = sun.lightMatrix * float4(v.world+n*0.037,1.0);
     float2 shadowUV = proj.xy * float2(0.5,-0.5) + 0.5;
@@ -279,11 +338,11 @@ fragment float4 relayFragment(MeshOutput v [[stage_in]],
     }
     float hemi = n.y * 0.5 + 0.5;
     float rim = pow(saturate(1.0+dot(n,d)),3.0);
-    float3 ambient = mix(float3(0.15,0.185,0.22),float3(0.37,0.49,0.64),hemi);
-    float3 envReflection = mix(float3(0.24,0.20,0.17),float3(0.31,0.45,0.61),saturate(reflect(d,n).y+0.22));
+    float3 ambient = mix(float3(0.20,0.231,0.26),float3(0.43,0.53,0.64),hemi);
+    float3 envReflection = mix(float3(0.23,0.25,0.27),float3(0.36,0.47,0.57),saturate(reflect(d,n).y+0.22));
     float3 lit = (base * ambient * (1.0-metalness*0.64) +
         mix(float3(0.034),base,metalness) * envReflection * (0.29 + rim * 1.38)) * occlusion;
-    lit = lit + directBRDF(base,rough,metalness,n,-d,light) * float3(3.78,2.80,1.75) * shade;
+    lit = lit + directBRDF(base,rough,metalness,n,-d,light) * float3(3.41,3.18,2.91) * shade;
     if (mat == 5.0) { lit = lit * 0.13 + v.tint*v.tint * 2.40 * v.info.w; }
     lit = lit + float3(0.51,0.67,0.83)*v.info.z*0.16;
     float3 encoded = toneMap(lit);

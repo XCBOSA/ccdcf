@@ -9,10 +9,11 @@
 
 typedef void (*ActionFn)(AutoTree,AutoTree);
 typedef enum { LOADING, SETUP, STARTING, PLAY, PAUSE, RESULT, VIDEO_ERROR } Screen;
-enum { START_W=414,START_H=620,MARGIN=13,STICK=94,FIRE=70 };
+enum { START_W=414,START_H=620,MARGIN=13,STICK=94,FIRE=70,FIRE_LEFT_SIZE=90,HEALTH_W=206 };
 enum { FIRE_RIGHT=1,FIRE_LEFT=2 };
 static const char *const difficulty_names[]={"练习","标准","挑战"};
 static Arena arena;
+static Unit previous[UNIT_MAX];
 static Pilot stick;
 static Screen screen;
 static int next_count=TEAM_MAX, width=START_W,height=START_H,drawW,drawH,fail_streak;
@@ -24,7 +25,7 @@ static int opened,requested_start,layout_seen;
 static Uint64 begin_loading;
 static int prior_cyan=-1,prior_coral=-1,prior_seconds=-1;
 static char prior_status[100];
-static int prior_fire=-1,prior_marker=-1;
+static int prior_fire=-1,prior_marker=-1,prior_health=-1,prior_trail=-1,looked_up;
 static float accumulator,start_yaw,start_pitch;
 static int looking,firing,first_press,reported_aim,reported_controls,key[SDL_SCANCODE_COUNT];
 
@@ -99,6 +100,9 @@ static void look_pad(AutoTree root,AutoTree sender) {
     }
     stick.yaw=remainderf(start_yaw+(float)dx*.0091f,2.f*PI_F);
     stick.pitch=relay_clamp(-1.3f,start_pitch-(float)dy*.0091f,1.3f);
+    if (!looked_up && stick.pitch>.64f) {
+        looked_up=1;printf("RELAY touch look upward pitch=%.3f\n",stick.pitch);fflush(stdout);
+    }
     if (!reported_aim && fabsf((float)dx)>20.f) {
         reported_aim=1;
         printf("RELAY touch aim yaw=%.3f\n",stick.yaw);fflush(stdout);
@@ -133,14 +137,18 @@ static AutoTree move_control(void) {
     return node;
 }
 static AutoTree fire_control(int left) {
+    const int span=left?FIRE_LEFT_SIZE:FIRE;
+    const double scale=(double)span/FIRE;
     AutoTree s=tree_newarr(),g=tree_newarr();
-    AutoTree disk=ellipse(2,2,66,66,"#583D35");
+    AutoTree disk=ellipse(2*scale,2*scale,66*scale,66*scale,"#583D35");
     disk.opacity=.88;disk.stroke="#F0B886";disk.lineWidth=1.4;disk.id=left ? "relayFireLeftDisk" : "relayFireDisk";
     tree_array_append(s,disk);
-    AutoTree rim=ellipse(8,8,54,54,"#00000000");rim.stroke="#B68E69";rim.lineWidth=.6;
+    AutoTree rim=ellipse(8*scale,8*scale,54*scale,54*scale,"#00000000");rim.stroke="#B68E69";rim.lineWidth=.6;
     tree_array_append(s,rim);
-    tree_array_append(s,@{type:"drawPath",fill:"#FFE9D1",sub:json_tree(
-        "[{\"type\":\"move\",\"x\":34,\"y\":17},{\"type\":\"lineTo\",\"x\":23,\"y\":37},{\"type\":\"lineTo\",\"x\":34,\"y\":37},{\"type\":\"lineTo\",\"x\":30,\"y\":53},{\"type\":\"lineTo\",\"x\":47,\"y\":31},{\"type\":\"lineTo\",\"x\":36,\"y\":31},{\"type\":\"close\"}]")});
+    AutoTree icon=@{type:"drawPath",fill:"#FFE9D1",sub:json_tree(
+        "[{\"type\":\"move\",\"x\":34,\"y\":17},{\"type\":\"lineTo\",\"x\":23,\"y\":37},{\"type\":\"lineTo\",\"x\":34,\"y\":37},{\"type\":\"lineTo\",\"x\":30,\"y\":53},{\"type\":\"lineTo\",\"x\":47,\"y\":31},{\"type\":\"lineTo\",\"x\":36,\"y\":31},{\"type\":\"close\"}]")};
+    icon.x=(span-FIRE)*.5;icon.y=(span-FIRE)*.5;
+    tree_array_append(s,icon);
     if (left) {
         tree_array_append(g,@{type:"tapGesture",count:1,action:&fire_tap_left});
         tree_array_append(g,@{type:"longPressGesture",duration:.19,recognitionDelay:.04,
@@ -150,7 +158,7 @@ static AutoTree fire_control(int left) {
         tree_array_append(g,@{type:"longPressGesture",duration:.19,recognitionDelay:.04,
             reportsRelease:1,maximumDistance:22,action:&fire_hold_right});
     }
-    AutoTree node=canvas(left ? "relayFireLeft" : "relayFire",s,FIRE,FIRE);
+    AutoTree node=canvas(left ? "relayFireLeft" : "relayFire",s,span,span);
     node.accessibilityLabel=left ? "左侧开火" : "开火";node.gestures=g;
     return node;
 }
@@ -165,7 +173,8 @@ static void enter_play(AutoTree root,AutoTree sender) {
 }
 static void prepare_match(void) {
     arena_begin(&arena,next_count,next_mode,(uint32_t)SDL_GetTicksNS());
-    reported_aim=reported_controls=0;last_total=0;
+    memcpy(previous,arena.units,sizeof previous);
+    reported_aim=reported_controls=looked_up=0;last_total=0;
     accumulator=0;last=0;hud_time=0;last_present=0;
     frames=submitted=missed=0;
     memset(frame_ms,0,sizeof frame_ms);memset(work_ms,0,sizeof work_ms);
@@ -211,23 +220,29 @@ static void normal(AutoTree root,AutoTree sender) { (void)sender;if (screen==SET
 static void hard(AutoTree root,AutoTree sender) { (void)sender;if (screen==SETUP) { next_mode=VETERAN;setup_values(root); } }
 
 static AutoTree match_hud(void) {
-    AutoTree header=tree_newarr(),footer=tree_newarr(),contents=tree_newarr(),text_plate=tree_newarr();
+    AutoTree header=tree_newarr(),contents=tree_newarr(),text_plate=tree_newarr();
     AutoTree points=tree_newarr();
-    tree_array_append(points,chip("relayCyan","青 00",62,26,14,"#173733","#BEE2D4"));
-    tree_array_append(points,chip("relayClock","4:00",51,26,14,"#192229","#E6ECE8"));
-    tree_array_append(points,chip("relayCoral","00 珊",62,26,14,"#3E3029","#EDCFB0"));
+    tree_array_append(points,chip("relayCyan","你 · 青队 00",94,26,13,"#173733","#B8F0D9"));
+    tree_array_append(points,chip("relayClock","4:00",46,26,14,"#192229","#E6ECE8"));
+    tree_array_append(points,chip("relayCoral","00 珊队",64,26,13,"#482D29","#FFD6BA"));
     AutoTree tally=hstack(points);tally.spacing=4;
-    AutoTree meta=chip("relayStatus","",206,22,12,"#1A252B","#DCE8E6");
+    AutoTree meta=chip("relayStatus","",HEALTH_W,22,12,"#1A252B","#DCE8E6");
+    AutoTree hp=tree_newarr();
+    AutoTree base=rect(0,0,HEALTH_W,9,"#1A252B"),trail=rect(2,2,HEALTH_W-4,5,"#F6D18B");
+    trail.id="relayHealthTrail";
+    AutoTree health=rect(2,2,HEALTH_W-4,5,"#62DDAD");health.id="relayHealth";
+    tree_array_append(hp,base);tree_array_append(hp,trail);tree_array_append(hp,health);
     tree_array_append(text_plate,tally);tree_array_append(text_plate,meta);
+    tree_array_append(text_plate,canvas("relayHealthBar",hp,HEALTH_W,9));
     AutoTree scores=vstack(text_plate);scores.spacing=4;
     tree_array_append(header,scores);tree_array_append(header,spacer());
     tree_array_append(header,action("relayPause","暂停",58,"#19262D","#D6E4DE",&pause_play));
-    AutoTree head=hstack(header);head.height=54;head.id="relayHead";
-    tree_array_append(footer,move_control());tree_array_append(footer,spacer());tree_array_append(footer,fire_control(0));
-    AutoTree foot=hstack(footer);
-    foot.height=STICK;foot.id="relayFoot";
+    AutoTree head=hstack(header);head.height=65;head.id="relayHead";
+    AutoTree joystick=anchored("relayMoveInset","topRight",move_control());
+    joystick.width=STICK+18;joystick.height=STICK+16;
     tree_array_append(contents,anchored("relayTopAnchor","top",head));
-    tree_array_append(contents,anchored("relayBottomAnchor","bottom",foot));
+    tree_array_append(contents,anchored("relayMoveAnchor","bottomLeft",joystick));
+    tree_array_append(contents,anchored("relayBottomAnchor","bottomRight",fire_control(0)));
     tree_array_append(contents,anchored("relayLeftAnchor","left",fire_control(1)));
     return contents;
 }
@@ -235,9 +250,11 @@ static char mark_ids[][16]={"relayMarkLeft","relayMarkRight","relayMarkUp","rela
 static void set_marker(AutoTree root,int marker) {
     if (marker==prior_marker) return;
     prior_marker=marker;
-    const char *color=marker==2 ? "#FFD096" : marker==1 ? "#F6FBFF" : "#CFE1E7";
-    for (int i=0;i<4;++i) ccd_ui_id(root,mark_ids[i]).fill=color;
+    for (int i=0;i<4;++i) ccd_ui_id(root,mark_ids[i]).opacity=marker==0;
+    ccd_ui_id(root,"relayHitCross").opacity=marker!=0;
+    ccd_ui_id(root,"relayHitCross").fill=marker==2?"#FFB96C":"#FFFFFF";
     AutoTree confirm=ccd_ui_id(root,"relayConfirm");confirm.opacity=marker==2 ? 1 : 0;
+    ccd_ui_id(root,"relayConfirmText").opacity=marker==2 ? 1 : 0;
 }
 static void fit(AutoTree root) {
     AutoTree layers=ccd_ui_id(root,"relayViewport");layers.width=width;layers.height=height;
@@ -247,21 +264,27 @@ static void fit(AutoTree root) {
         static const int dx[]={-10,4,-1,-1},dy[]={-1,-1,-10,4};
         AutoTree s=ccd_ui_id(root,mark_ids[i]);s.x=width*.5+dx[i];s.y=height*.5+dy[i];
     }
-    AutoTree confirm=ccd_ui_id(root,"relayConfirm");
-    confirm.x=width*.5-18;confirm.y=height*.5+22;
+    AutoTree hit=ccd_ui_id(root,"relayHitCross");hit.x=width*.5;hit.y=height*.5;
+    AutoTree confirm=ccd_ui_id(root,"relayConfirm");confirm.x=width*.5-44;confirm.y=height*.5+31;
+    AutoTree confirmText=ccd_ui_id(root,"relayConfirmText");confirmText.x=width*.5-29;confirmText.y=height*.5+35;
     int hud_w=width>2*MARGIN ? width-2*MARGIN : 1,hud_h=height>2*MARGIN ? height-2*MARGIN : 1;
     AutoTree hud=ccd_ui_id(root,"relayHUD");hud.width=hud_w;hud.height=hud_h;
     if (screen==PLAY) {
         AutoTree top=ccd_ui_id(root,"relayTopAnchor");top.width=hud_w;top.height=hud_h;
         AutoTree bot=ccd_ui_id(root,"relayBottomAnchor");bot.width=hud_w;bot.height=hud_h;
+        AutoTree move=ccd_ui_id(root,"relayMoveAnchor");move.width=hud_w;move.height=hud_h;
         AutoTree left=ccd_ui_id(root,"relayLeftAnchor");left.width=hud_w;left.height=hud_h;
-        ccd_ui_id(root,"relayHead").width=hud_w;ccd_ui_id(root,"relayFoot").width=hud_w;
+        ccd_ui_id(root,"relayHead").width=hud_w;
     }
     AutoTree overlay=ccd_ui_id(root,"relayOverlay");overlay.width=width;overlay.height=height;
     if (screen!=PLAY) {
         AutoTree shade=ccd_ui_id(root,"relayShade");shade.width=width;shade.height=height;
         AutoTree shade_rect=ccd_ui_id(root,"relayShadeRect");shade_rect.width=width;shade_rect.height=height;
-        if (screen==SETUP) ccd_ui_id(root,"relayMenuCard").width=width>352 ? 332 : width-18;
+        int panel_w=width>352 ? 332 : width-18;
+        int target_h=screen==SETUP || screen==STARTING ? 366 : screen==RESULT ? 306 : screen==PAUSE ? 256 : 292;
+        AutoTree scroll=ccd_ui_id(root,"relayCardScroll");
+        scroll.width=panel_w;scroll.height=height-16<target_h ? height-16 : target_h;
+        ccd_ui_id(root,"relayMenuCard").width=panel_w;
     }
 }
 static void show_page(AutoTree root) {
@@ -272,10 +295,12 @@ static void show_page(AutoTree root) {
     aim.gestures=gs;
     aim.opacity=screen==PLAY ? 1 : 0;
     for (int i=0;i<4;++i) ccd_ui_id(root,mark_ids[i]).opacity=screen==PLAY ? 1 : 0;
-    ccd_ui_id(root,"relayConfirm").opacity=0;
+    ccd_ui_id(root,"relayConfirm").opacity=0;ccd_ui_id(root,"relayConfirmText").opacity=0;
+    ccd_ui_id(root,"relayHitCross").opacity=0;
     if (screen==PLAY) {
         hud.sub=match_hud();overlay.sub=page;fit(root);
-        prior_cyan=prior_coral=prior_seconds=-1;prior_status[0]=0;prior_fire=-1;prior_marker=-1;
+        prior_cyan=prior_coral=prior_seconds=-1;prior_status[0]=0;
+        prior_fire=prior_marker=prior_health=prior_trail=-1;
         return;
     }
     hud.sub=tree_newarr();
@@ -289,7 +314,7 @@ static void show_page(AutoTree root) {
     tree_array_append(body,chip("relayVenue","TIDE RELAY   /   STORMDECK",232,25,12,"#26342F","#C9DEC9"));
     tree_array_append(body,words("潮汐中继",37,"#F5F4EB"));
     if (screen==SETUP || screen==STARTING) {
-        tree_array_append(body,words("海上平台   /   离线双队战",14,"#D0DCD4"));
+        tree_array_append(body,words("你 · 青队  /  对手 · 珊队",14,"#C2E7D4"));
         AutoTree readout=words("",17,"#EDF8FC");readout.id="relaySizeReadout";
         AutoTree sizes=tree_newarr();
         tree_array_append(sizes,action("relayMinus","−",42,"#294256","#E5F3F7",&minus_count));
@@ -331,9 +356,9 @@ static void show_page(AutoTree root) {
     }
     AutoTree card=vstack(body);card.spacing=screen==SETUP || screen==STARTING ? 9 : 13;
     card.id="relayMenuCard";card.width=332;card.colorbg="#161F22";card.cornerRadius=17;
-    if (screen==SETUP || screen==STARTING) card.height=322;
-    else if (screen==PAUSE || screen==RESULT) card.height=250;
-    tree_array_append(page,card);
+    card.paddingTop=16;card.paddingBottom=16;
+    AutoTree cards=tree_newarr();tree_array_append(cards,card);
+    tree_array_append(page,@{type:"vscroll",id:"relayCardScroll",sub:cards});
     overlay.sub=page;fit(root);
     if (screen==SETUP || screen==STARTING) setup_values(root);
 }
@@ -349,11 +374,11 @@ static void refresh_hud(AutoTree root) {
     char digits[32],detail[100];
     int seconds=(int)ceilf(arena.left);
     if (arena.teams[0]!=prior_cyan) {
-        prior_cyan=arena.teams[0];snprintf(digits,sizeof digits,"青 %02d",prior_cyan);
+        prior_cyan=arena.teams[0];snprintf(digits,sizeof digits,"你 · 青队 %02d",prior_cyan);
         ccd_ui_id(root,"relayCyan").text=digits;
     }
     if (arena.teams[1]!=prior_coral) {
-        prior_coral=arena.teams[1];snprintf(digits,sizeof digits,"%02d 珊",prior_coral);
+        prior_coral=arena.teams[1];snprintf(digits,sizeof digits,"%02d 珊队",prior_coral);
         ccd_ui_id(root,"relayCoral").text=digits;
     }
     if (seconds!=prior_seconds) {
@@ -363,12 +388,19 @@ static void refresh_hud(AutoTree root) {
     Unit *u=&arena.units[0];
     if (u->hp<=0) snprintf(detail,sizeof detail," %.1f 秒后重新接入   ·   %dv%d ",u->spawn,arena.per_team,arena.per_team);
     else {
-        const char *note=arena.confirmed>0 ? " / 击破 +1" :
-            arena.feedback>0 && arena.last_hit ? " / 命中" : u->shield>0 ? " / 保护" : "";
-        snprintf(detail,sizeof detail,"护甲 %d · 能量 %d%% · %dv%d%s",
+        const char *note=u->hp<=25.f ? " · 危险" : u->shield>0 ? " · 保护" : "";
+        snprintf(detail,sizeof detail,"生命 %d · 能量 %d%% · %dv%d%s",
             (int)ceilf(u->hp),(int)u->energy,arena.per_team,arena.per_team,note);
     }
     if (strcmp(detail,prior_status)) { ccd_ui_id(root,"relayStatus").text=detail;strcpy(prior_status,detail); }
+    int hp=(int)ceilf(u->hp),trail=(int)ceilf(u->hp>0?u->display_hp:0);
+    if (prior_health!=hp) {
+        prior_health=hp;AutoTree bar=ccd_ui_id(root,"relayHealth");
+        bar.width=(HEALTH_W-4)*hp*.01;bar.fill=hp<=25?"#FF514F":hp<=50?"#F4BD66":"#62DDAD";
+    }
+    if (prior_trail!=trail) {
+        prior_trail=trail;ccd_ui_id(root,"relayHealthTrail").width=(HEALTH_W-4)*trail*.01;
+    }
     int active=(firing|first_press);
     if (active!=prior_fire) {
         ccd_ui_id(root,"relayFireDisk").fill=active&FIRE_RIGHT ? "#A5654B" : "#583D35";
@@ -449,6 +481,7 @@ static void clock_tick(AutoTree root,AutoTree sender) {
             input.yaw=stick.yaw;
             input.fire=first_press || firing || key[SDL_SCANCODE_SPACE];
             unsigned fired=arena.player_shots;
+            memcpy(previous,arena.units,sizeof previous);
             arena_tick(&arena,input,1.f/60.f);
             if (arena.player_shots!=fired) {
                 const int source=(firing|first_press)&~reported_controls;
@@ -470,7 +503,7 @@ static void clock_tick(AutoTree root,AutoTree sender) {
                 printf("RELAY elimination score=%02d:%02d player=%u\n",arena.teams[0],arena.teams[1],arena.player_points);
             last_total=total;
         }
-        if (arena.finished) {
+        if (arena.finished && arena.finish_age>=(arena.confirmed>0.f?1.45f:.65f)) {
             printf("RELAY result %02d:%02d pulses=%u player-hit=%u bot-hit=%u\n",
                 arena.teams[0],arena.teams[1],arena.player_shots,arena.player_hits,arena.bot_hits);
             fflush(stdout);release_controls();screen=RESULT;show_page(root);
@@ -485,7 +518,8 @@ static void clock_tick(AutoTree root,AutoTree sender) {
     if (screen==PLAY || screen==STARTING || screen==LOADING || now-frame_time>=82) {
         frame_time=now;
         Uint64 frame_begin=SDL_GetTicksNS();
-        int result=relay_video_frame(&arena,stick.yaw,stick.pitch,
+        float alpha=screen==PLAY?relay_clamp(0.f,accumulator*60.f,1.f):1.f;
+        int result=relay_video_frame(&arena,previous,alpha,stick.yaw,stick.pitch,
             screen==PLAY || screen==PAUSE || screen==RESULT || screen==STARTING);
         Uint64 frame_end=SDL_GetTicksNS();
         if (screen==PLAY) frame_stats(frame_begin,frame_end,result);
@@ -513,9 +547,17 @@ static AutoTree root_nodes(void) {
     AutoTree up=rect(0,0,2,6,"#E9FFF9");up.id="relayMarkUp";
     AutoTree down=rect(0,0,2,6,"#E9FFF9");down.id="relayMarkDown";
     tree_array_append(marks,left);tree_array_append(marks,right);tree_array_append(marks,up);tree_array_append(marks,down);
-    AutoTree badge=@{type:"drawPath",id:"relayConfirm",fill:"#FFC68D",opacity:0,sub:json_tree(
-        "[{\"type\":\"move\",\"x\":0,\"y\":0},{\"type\":\"lineTo\",\"x\":12,\"y\":0},{\"type\":\"lineTo\",\"x\":18,\"y\":7},{\"type\":\"lineTo\",\"x\":24,\"y\":0},{\"type\":\"lineTo\",\"x\":36,\"y\":0},{\"type\":\"lineTo\",\"x\":18,\"y\":15},{\"type\":\"close\"}]")};
+    AutoTree hit=@{type:"drawPath",id:"relayHitCross",fill:"#FFFFFF",opacity:0,sub:json_tree(
+        "[{\"type\":\"move\",\"x\":-13,\"y\":-10},{\"type\":\"lineTo\",\"x\":-10,\"y\":-13},{\"type\":\"lineTo\",\"x\":-4,\"y\":-7},{\"type\":\"lineTo\",\"x\":-7,\"y\":-4},{\"type\":\"close\"},"
+        "{\"type\":\"move\",\"x\":10,\"y\":-13},{\"type\":\"lineTo\",\"x\":13,\"y\":-10},{\"type\":\"lineTo\",\"x\":7,\"y\":-4},{\"type\":\"lineTo\",\"x\":4,\"y\":-7},{\"type\":\"close\"},"
+        "{\"type\":\"move\",\"x\":-10,\"y\":13},{\"type\":\"lineTo\",\"x\":-13,\"y\":10},{\"type\":\"lineTo\",\"x\":-7,\"y\":4},{\"type\":\"lineTo\",\"x\":-4,\"y\":7},{\"type\":\"close\"},"
+        "{\"type\":\"move\",\"x\":13,\"y\":10},{\"type\":\"lineTo\",\"x\":10,\"y\":13},{\"type\":\"lineTo\",\"x\":4,\"y\":7},{\"type\":\"lineTo\",\"x\":7,\"y\":4},{\"type\":\"close\"}]")};
+    AutoTree badge=@{type:"drawRect",id:"relayConfirm",fill:"#282321",stroke:"#FFB96C",
+        lineWidth:1,opacity:0,width:88,height:30,radius:7};
+    AutoTree message=@{type:"drawText",id:"relayConfirmText",text:"击败 +1",color:"#FFE1AD",fontSize:15,opacity:0};
+    tree_array_append(marks,hit);
     tree_array_append(marks,badge);
+    tree_array_append(marks,message);
     /* Keep crosshair and drag on the same receiving canvas so the overlay
        cannot intercept aim. Starting on the left still never rotates. */
     AutoTree aim=canvas("relayAim",marks,START_W,START_H);

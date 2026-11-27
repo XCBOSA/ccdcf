@@ -16,7 +16,7 @@ typedef struct { float x0,z0,x1,z1,h; unsigned finish; } Cover;
 typedef enum { TRAINING, STANDARD, VETERAN, MODE_COUNT } Difficulty;
 typedef struct {
     float x,z,yaw,hp,energy,shot,spawn,shield,flash,decision,visibility;
-    float gait,pace,recoil;
+    float gait,pace,recoil,walk_yaw,vx,vz,display_hp;
     int team,mark,serial,seeing;
 } Unit;
 typedef struct { V3 origin,end; float life; int team,hit,elimination; } Pulse;
@@ -25,7 +25,7 @@ typedef struct {
     Pulse pulses[PULSE_MAX];
     unsigned rng, pulse_cursor, player_shots, player_hits, player_points, downs, bot_shots, bot_hits;
     int per_team, teams[2], finished, winner, last_hit;
-    float left, feedback, confirmed;
+    float left, feedback, confirmed, damage, finish_age;
     Difficulty mode;
 } Arena;
 typedef struct { float side,ahead,yaw,pitch; int fire; } Pilot;

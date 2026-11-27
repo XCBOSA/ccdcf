@@ -359,7 +359,7 @@ static unsigned landscape(Builder *b) {
     return first;
 }
 static void salvage_crew(Builder *b) {
-    const unsigned suit=0x525b5a, plate=0x5d6664, trim=0x343d3e, stitch=0x8c8b79;
+    const unsigned suit=0x665d4f, plate=0x626358, trim=0x39403b, stitch=0x8c8b79;
     const Pose torso=pose(0,0,0,0,CORE),helmet=pose(0,0,0,0,HEAD);
     static const Section flight_suit[]={
         {.723f,.073f,.069f,.013f},{.785f,.176f,.122f,.019f},{.900f,.184f,.135f,.021f},
@@ -369,31 +369,41 @@ static void salvage_crew(Builder *b) {
         {.976f,.151f,.129f,.012f},{1.003f,.182f,.158f,.009f},{1.143f,.213f,.169f,.008f},
         {1.238f,.223f,.160f,.000f},{1.327f,.198f,.143f,.005f},{1.352f,.116f,.094f,.007f}
     }, head[]={
-        {1.387f,.045f,.057f,.001f},{1.424f,.089f,.108f,-.008f},{1.505f,.114f,.127f,-.002f},
-        {1.579f,.123f,.132f,.011f},{1.666f,.110f,.119f,.020f},{1.715f,.061f,.073f,.028f},
-        {1.728f,.001f,.001f,.031f}
-    }, faceplate[]={
-        {1.505f,.108f,.133f,-.003f},{1.531f,.126f,.147f,-.010f},
-        {1.591f,.127f,.144f,.003f},{1.630f,.121f,.133f,.010f}
-    }, visor[]={
-        {1.536f,.126f,.149f,-.013f},{1.565f,.131f,.151f,-.005f},{1.608f,.127f,.145f,.002f}
+        {1.398f,.054f,.053f,.006f},{1.438f,.059f,.065f,-.010f},
+        {1.463f,.057f,.076f,-.017f},{1.486f,.081f,.085f,-.005f},
+        {1.520f,.096f,.102f,.010f},{1.550f,.099f,.101f,.013f},
+        {1.582f,.094f,.092f,.015f},{1.618f,.091f,.102f,.020f},
+        {1.654f,.080f,.092f,.022f},{1.686f,.055f,.074f,.026f},{1.709f,.002f,.002f,.024f}
+    }, cap[]={
+        {1.586f,.097f,.109f,.015f},{1.612f,.109f,.117f,.013f},
+        {1.649f,.107f,.114f,.020f},{1.681f,.094f,.096f,.028f},
+        {1.712f,.065f,.072f,.029f},{1.728f,.002f,.002f,.031f}
     };
     PROFILE(b,torso,flight_suit,-PI_F,PI_F,14,suit,M_RUBBER);
     PROFILE(b,torso,vest,-PI_F,PI_F,14,plate,M_PAINT);
-    PROFILE(b,helmet,head,-PI_F,PI_F,18,0x626d70,M_PAINT);
-    PROFILE(b,helmet,faceplate,-1.31f,1.31f,12,0x343f45,M_STEEL);
-    PROFILE(b,helmet,visor,-1.11f,1.11f,12,0x5d7b83,M_VISOR);
-    shell(b,pose(0,1.466f,-.109f,0,HEAD),.092f,.042f,.040f,.018f,trim,M_RUBBER);
-    shell(b,pose(0,1.170f,.151f,0,CORE),.306f,.346f,.194f,.043f,trim,M_PAINT);
-    shell(b,pose(0,1.184f,.251f,0,CORE),.235f,.246f,.032f,.013f,0x707771,M_STEEL);
-    shell(b,pose(0,1.282f,.271f,0,CORE),.159f,.039f,.015f,.004f,0xbbc4be,M_TEAM);
+    PROFILE(b,helmet,head,-PI_F,PI_F,26,0xd49a79,M_SKIN);
+    PROFILE(b,helmet,cap,-PI_F,PI_F,20,0x53554a,M_RUBBER);
+    shell(b,pose(0,1.601f,-.105f,0,HEAD),.172f,.017f,.071f,.006f,0x414438,M_RUBBER);
+    const Section nose[]={
+        {1.509f,.011f,.005f,-.093f},{1.520f,.015f,.018f,-.100f},
+        {1.531f,.011f,.017f,-.104f},{1.551f,.009f,.011f,-.096f},
+        {1.568f,.008f,.004f,-.092f}
+    };
+    PROFILE(b,helmet,nose,-1.58f,1.58f,10,0xd4a083,M_SKIN);
+    smooth_shell(b,pose(0,1.492f,-.089f,0,HEAD),.045f,.007f,.009f,.003f,0x916157,M_SKIN);
+    smooth_shell(b,pose(0,1.158f,.147f,0,CORE),.297f,.322f,.146f,.044f,trim,M_RUBBER);
+    shell(b,pose(0,1.176f,.218f,0,CORE),.225f,.220f,.039f,.014f,0x707769,M_RUBBER);
+    shell(b,pose(0,1.258f,.242f,0,CORE),.154f,.038f,.011f,.004f,0xbbc4be,M_TEAM);
     shell(b,pose(0,1.211f,-.168f,0,CORE),.272f,.036f,.020f,.007f,0xb6c3bf,M_TEAM);
     for (int s=-1;s<=1;s+=2) {
         const int arm=s<0?ARM_L:ARM_R,leg=s<0?LEG_L:LEG_R,shin=s<0?SHIN_L:SHIN_R;
         const Pose limb=pose(0,0,0,0,arm);
         const unsigned grip=0x414a47;
-        shell(b,pose(s*.122f,1.542f,.023f,.08f*s,HEAD),.040f,.096f,.091f,.013f,0x444d4a,M_STEEL);
-        shell(b,pose(s*.122f,1.552f,-.049f,0,HEAD),.030f,.013f,.061f,.003f,0xa9c2b8,M_TEAM);
+        smooth_shell(b,pose(s*.095f,1.535f,.015f,.14f*s,HEAD),.030f,.057f,.034f,.010f,0xc28a70,M_SKIN);
+        smooth_shell(b,pose(s*.036f,1.553f,-.082f,-.23f*s,HEAD),.028f,.009f,.010f,.003f,0xc5bdb0,M_EYES);
+        smooth_shell(b,pose(s*.035f,1.553f,-.088f,-.18f*s,HEAD),.009f,.009f,.003f,.001f,0x343c34,M_EYES);
+        shell(b,pose(s*.037f,1.565f,-.084f,-.70f*s,HEAD),.035f,.005f,.005f,.002f,0x453934,M_EYES);
+        shell(b,pose(s*.086f,1.497f,-.007f,.31f*s,HEAD),.009f,.100f,.014f,.003f,0x414338,M_RUBBER);
         const Section shoulders[]={
             {1.196f,.058f,.078f,.006f},{1.226f,.089f,.106f,.009f},
             {1.298f,.092f,.106f,.010f},{1.345f,.046f,.063f,.007f}
@@ -405,7 +415,7 @@ static void salvage_crew(Builder *b) {
         tube(b,limb,shoulder,elbow,.086f,.059f,suit,M_RUBBER,10);
         tube(b,limb,elbow,palm,.065f,.039f,suit,M_RUBBER,10);
         shell(b,pose(s*.297f,1.035f,.025f,0,arm),.118f,.105f,.117f,.024f,trim,M_PAINT);
-        shell(b,pose(palm.x,palm.y,palm.z,0,arm),.078f,.093f,.097f,.023f,grip,M_RUBBER);
+        smooth_shell(b,pose(palm.x,palm.y,palm.z,0,arm),.072f,.084f,.093f,.024f,grip,M_RUBBER);
         shell(b,pose(s*.135f,1.092f,-.153f,.12f*s,CORE),.103f,.118f,.061f,.014f,0x6f7060,M_RUBBER);
         shell(b,pose(s*.140f,1.137f,-.184f,.12f*s,CORE),.091f,.018f,.014f,.007f,stitch,M_RUBBER);
         shell(b,pose(s*.163f,.948f,.032f,0,CORE),.136f,.088f,.215f,.019f,0x514e43,M_RUBBER);
@@ -480,6 +490,13 @@ RelayMeshes relay_make_meshes(RelayVertex *storage,unsigned capacity) {
     quad(&b,p,v3(-1,0,0),v3(-1,0,1),v3(1,0,1),v3(1,0,0),n,0xffffff,M_FX);
     quad(&b,p,v3(0,-1,0),v3(0,-1,1),v3(0,1,1),v3(0,1,0),n,0xffffff,M_FX);
     m.effect.count=b.n-m.effect.first;
+    p=pose(0,0,0,0,STATIC_PART);
+    m.health.first=b.n;
+    quad(&b,p,v3(0,0,0),v3(1,0,0),v3(1,1,0),v3(0,1,0),n,0xffffff,M_HEALTH);
+    m.health.count=b.n-m.health.first;
+    m.damage.first=b.n;
+    quad(&b,p,v3(-1,-1,0),v3(1,-1,0),v3(1,1,0),v3(-1,1,0),n,0xffffff,M_DAMAGE);
+    m.damage.count=b.n-m.damage.first;
     if (b.failed) return (RelayMeshes){0};
     return m;
 }

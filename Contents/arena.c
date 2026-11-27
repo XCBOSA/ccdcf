@@ -1,4 +1,5 @@
 #include "arena.h"
+#include "motion.h"
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -120,7 +121,8 @@ static void reset_unit(Arena *a,int i,int first) {
     static const float column[]={0,-4,4,-8,8,0,-4,4,-8,8};
     float z=(slot<5 ? 17.0f : 19.4f)*(team ? -1.f : 1.f);
     int serial=u->serial+1;
-    *u=(Unit){.x=column[slot],.z=z,.yaw=team ? PI_F : 0.f,.hp=100.f,.energy=100.f,
+    *u=(Unit){.x=column[slot],.z=z,.yaw=team ? PI_F : 0.f,.walk_yaw=team ? PI_F : 0.f,
+        .hp=100.f,.display_hp=100.f,.energy=100.f,
         .shot=(float)slot*.034f,.shield=first ? .55f : 1.35f,.decision=(float)slot*.025f,
         .team=team,.mark=-1,.serial=serial};
 }
@@ -159,8 +161,7 @@ static void fire(Arena *a,int i,float yaw,float pitch) {
     u->recoil=.14f;
     u->energy-=20.f;
     if (!i) {
-        a->feedback=.17f;
-        a->last_hit=valid;
+        if (valid) { a->feedback=.24f;a->last_hit=1; }
         a->player_hits+=(unsigned)valid;
     }
     if (valid) {
@@ -168,14 +169,14 @@ static void fire(Arena *a,int i,float yaw,float pitch) {
         Unit *v=&a->units[hit];
         v->hp=fmaxf(0.f,v->hp-(i ? s->damage : 29.f));
         v->flash=.16f;
+        if (!hit) a->damage=.34f;
         if (!v->hp) {
             v->spawn=RESPAWN_SECONDS;
-            v->yaw=atan2f(u->x-v->x,v->z-u->z);
             eliminated=1;
             ++a->teams[u->team];
             a->player_points+=(unsigned)(i==0);
             a->downs+=(unsigned)(hit==0);
-            if (i==0) a->confirmed=1.16f;
+            if (i==0) a->confirmed=1.8f;
         }
     }
     Pulse *p=&a->pulses[a->pulse_cursor++%PULSE_MAX];
@@ -208,8 +209,13 @@ static void pilot_bot(Arena *a,int i,float dt) {
     const Skill *s=&skills[a->mode];
     if (u->decision<=0) {
         float best=s->range*s->range;
+        int old=u->mark;
         u->mark=-1;
         int base=(1-u->team)*TEAM_MAX;
+        if (old>=base && old<base+a->per_team && a->units[old].hp>0 &&
+            visible(u,&a->units[old],s->range)) {
+            u->mark=old;best=dist2(u,&a->units[old])*.68f;
+        }
         for (int j=base;j<base+a->per_team;++j) {
             Unit *v=&a->units[j];
             float d=dist2(u,v);
@@ -223,24 +229,27 @@ static void pilot_bot(Arena *a,int i,float dt) {
         u->seeing=u->mark>=0 && a->units[u->mark].hp>0 && visible(u,&a->units[u->mark],s->range);
     }
     int seeing=u->seeing && u->mark>=0 && a->units[u->mark].hp>0 && dist2(u,&a->units[u->mark])>.0001f;
-    float dx=0.f,dz=0.f;
+    float dx=0.f,dz=0.f,desired=u->yaw;
     if (seeing) {
         Unit *v=&a->units[u->mark];
         float x=v->x-u->x,z=v->z-u->z;
         float d=sqrtf(x*x+z*z);
-        u->yaw=atan2f(x,-z);
+        desired=atan2f(x,-z);
         float approach=d>8.3f ? 1.f : d<4.2f ? -.51f : .12f;
         float side=(((int)(a->left*.77f)+i)&1) ? .55f : -.55f;
         dx=(x*approach+z*side)/d; dz=(z*approach-x*side)/d;
-        if (u->shot<=0 && u->energy>=20.f)
-            fire(a,i,u->yaw+jitter(a)*s->spread, -.024f+jitter(a)*s->spread*.73f);
     } else {
         flow_target(u,&dx,&dz);
-        if (fabsf(dx)+fabsf(dz)>.03f) u->yaw=atan2f(dx,-dz);
+        if (dx*dx+dz*dz>.0225f) desired=atan2f(dx,-dz);
     }
     float mag=sqrtf(dx*dx+dz*dz);
     if (mag>1.f) { dx/=mag; dz/=mag; }
-    move(u,dx*dt*s->speed,dz*dt*s->speed);
+    u->yaw=remainderf(u->yaw+relay_clamp(-4.5f,relay_angle_delta(u->yaw,desired)*7.1f,4.5f)*dt,2.f*PI_F);
+    float ease=fminf(1.f,dt*5.5f);
+    u->vx+=(dx*s->speed-u->vx)*ease;u->vz+=(dz*s->speed-u->vz)*ease;
+    move(u,u->vx*dt,u->vz*dt);
+    if (seeing && u->shot<=0 && u->energy>=20.f && fabsf(relay_angle_delta(u->yaw,desired))<.19f)
+        fire(a,i,u->yaw+jitter(a)*s->spread,-.024f+jitter(a)*s->spread*.73f);
 }
 static void separate(Arena *a) {
     for (int i=0;i<UNIT_MAX;++i) if (enabled(a,i) && a->units[i].hp>0)
@@ -248,18 +257,30 @@ static void separate(Arena *a) {
             Unit *u=&a->units[i],*v=&a->units[j];
             float dx=v->x-u->x,dz=v->z-u->z,d2=dx*dx+dz*dz;
             if (d2>=.60f*.60f) continue;
-            float dist=sqrtf(d2),push=(.60f-dist)*.44f;
+            float dist=sqrtf(d2),push=fminf(.018f,(.60f-dist)*.24f);
             if (dist<.001f) { dx=(j&1) ? .001f : -.001f; dz=0; dist=.001f; }
             move(u,-dx/dist*push,-dz/dist*push);
             move(v,dx/dist*push,dz/dist*push);
         }
 }
 void arena_tick(Arena *a,Pilot input,float dt) {
-    if (a->finished || !(dt>0.f && dt<=.05f)) return;
-    a->left=fmaxf(0.f,a->left-dt);
+    if (!(dt>0.f && dt<=.05f)) return;
     a->feedback=fmaxf(0.f,a->feedback-dt);
     a->confirmed=fmaxf(0.f,a->confirmed-dt);
+    a->damage=fmaxf(0.f,a->damage-dt);
     for (int i=0;i<PULSE_MAX;++i) a->pulses[i].life=fmaxf(0.f,a->pulses[i].life-dt);
+    if (a->finished) {
+        a->finish_age+=dt;
+        for (int i=0;i<UNIT_MAX;++i) if (enabled(a,i)) {
+            Unit *u=&a->units[i];
+            if (u->hp<=0) u->spawn=fmaxf(.01f,u->spawn-dt);
+            u->flash=fmaxf(0.f,u->flash-dt);u->recoil=fmaxf(0.f,u->recoil-dt);
+        }
+        return;
+    }
+    a->left=fmaxf(0.f,a->left-dt);
+    float px[UNIT_MAX],pz[UNIT_MAX];int serials[UNIT_MAX];
+    for (int i=0;i<UNIT_MAX;++i) { px[i]=a->units[i].x;pz[i]=a->units[i].z;serials[i]=a->units[i].serial; }
     for (int i=0;i<UNIT_MAX;++i) if (enabled(a,i)) {
         Unit *u=&a->units[i];
         u->flash=fmaxf(0.f,u->flash-dt);
@@ -270,11 +291,11 @@ void arena_tick(Arena *a,Pilot input,float dt) {
             continue;
         }
         u->shield=fmaxf(0.f,u->shield-dt);
+        u->display_hp=fmaxf(u->hp,u->display_hp-130.f*dt);
         u->shot=fmaxf(0.f,u->shot-dt);
         u->energy=fminf(100.f,u->energy+dt*(i ? 43.f : 50.f));
         u->decision-=dt;
         u->visibility-=dt;
-        float px=u->x,pz=u->z;
         if (i) pilot_bot(a,i,dt);
         else {
             u->yaw=input.yaw;
@@ -285,13 +306,25 @@ void arena_tick(Arena *a,Pilot input,float dt) {
             if (input.fire && u->shot<=0 && u->energy>=20.f)
                 fire(a,0,input.yaw,relay_clamp(-1.35f,input.pitch,1.35f));
         }
-        float dx=u->x-px,dz=u->z-pz;
-        float steps=sqrtf(dx*dx+dz*dz);
-        u->pace+=(fminf(1.f,steps/(2.2f*dt))-u->pace)*fminf(dt*13.f,1.f);
-        u->gait+=steps*8.f;
         if (a->teams[0]>=SCORE_GOAL || a->teams[1]>=SCORE_GOAL) break;
     }
     separate(a);
+    for (int i=0;i<UNIT_MAX;++i) if (enabled(a,i)) {
+        Unit *u=&a->units[i];
+        if (u->hp<=0 || serials[i]!=u->serial) continue;
+        float dx=u->x-px[i],dz=u->z-pz[i],distance=hypotf(dx,dz);
+        u->pace+=(fminf(1.f,distance/(2.65f*dt))-u->pace)*fminf(dt*8.f,1.f);
+        float direction=1.f;
+        if (distance>.003f) {
+            float target=atan2f(dx,-dz);
+            float delta=relay_angle_delta(u->yaw,target);
+            if (fabsf(delta)>PI_F*.53f) target+=PI_F;
+            u->walk_yaw=remainderf(u->walk_yaw+
+                relay_clamp(-5.f,relay_angle_delta(u->walk_yaw,target)*9.f,5.f)*dt,2.f*PI_F);
+            if (dx*sinf(u->walk_yaw)-dz*cosf(u->walk_yaw)<0.f) direction=-1.f;
+        }
+        u->gait=remainderf(u->gait+direction*distance*(2.f*PI_F/relay_step_length(u->pace)),2.f*PI_F);
+    }
     if (a->left<=0 || a->teams[0]>=SCORE_GOAL || a->teams[1]>=SCORE_GOAL) {
         a->finished=1;
         a->winner=a->teams[0]==a->teams[1] ? -1 : a->teams[0]>a->teams[1] ? 0 : 1;
