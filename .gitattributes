@@ -1,4 +1,2 @@
 # Packed texture bytes, not text.
 Contents/Assets/*.rgb binary
-# Produced Showcase media is downloaded by the catalog, not loaded by the game.
-Showcase/*.png filter=lfs diff=lfs merge=lfs -text
